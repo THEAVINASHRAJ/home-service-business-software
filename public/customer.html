@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Service</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font:16px/1.5 Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased;color:#101828;
+  background:#f4f5fb radial-gradient(900px 440px at 100% -10%,#e5e0ff 0%,transparent 60%),radial-gradient(800px 420px at -10% 110%,#dbeafe 0%,transparent 55%);background-attachment:fixed}
+main{max-width:580px;margin:0 auto;padding:22px 14px 40px}
+.card{background:#fff;border:1px solid #ebedf5;border-radius:20px;padding:22px;margin-bottom:14px;box-shadow:0 1px 2px #1018280d,0 16px 36px -14px #1e1b4b33;animation:rise .25s ease both}
+@keyframes rise{from{opacity:0;transform:translateY(8px)}}
+h1{font-size:23px;letter-spacing:-.02em;margin:0 0 2px;background:linear-gradient(135deg,#7c6cf2,#3b82f6);-webkit-background-clip:text;background-clip:text;color:transparent}
+table{width:100%;border-collapse:collapse}td{padding:9px 0;border-bottom:1px solid #eef0f6;vertical-align:top}td:last-child{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}tr:last-child>td{border-bottom:0}
+button{background:linear-gradient(135deg,#9b8cf7,#6c7cf5 50%,#3b82f6);color:#fff;border:0;border-radius:13px;padding:15px;font:inherit;font-weight:700;width:100%;cursor:pointer;
+  box-shadow:0 1px 2px #1018281f,0 10px 22px -6px #6c7cf5a6,inset 0 1px 0 #ffffff40;transition:transform .12s,filter .15s}
+button:hover{filter:brightness(1.06);transform:translateY(-1px)}button:active{transform:scale(.99)}
+button.ghost{background:#fff;color:#101828;border:1px solid #dfe2ee;font-weight:600;padding:11px;margin-top:10px;box-shadow:0 1px 2px #1018280d}button.ghost:hover{background:#f8f8ff;filter:none}
+input,textarea,select{font:inherit;padding:12px;border:1px solid #dfe2ee;border-radius:12px;width:100%;margin:6px 0 14px;background:#fff;color:#101828;box-shadow:0 1px 2px #1018280a;transition:border-color .15s,box-shadow .15s}
+input:focus,textarea:focus,select:focus{outline:0;border-color:#7c7ff0;box-shadow:0 0 0 4px #6c7cf52e}
+select{appearance:none;-webkit-appearance:none;padding-right:40px;cursor:pointer;background:#fff url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='%23667085' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 7.5l5 5 5-5'/%3E%3C/svg%3E") no-repeat right 13px center/16px}
+label{font-size:14px;font-weight:500;color:#475467}
+input[type=checkbox]{width:20px;height:20px;margin:0 10px 0 0;vertical-align:middle;accent-color:#5b5fe9;box-shadow:none}
+.mute{color:#667085;font-size:14px}.ok{background:#e3fbec;color:#067647;padding:14px;border-radius:12px;font-weight:600}.err{color:#b42318}
+.sig{border:1.5px dashed #b3b8cc;border-radius:12px;width:100%;height:150px;touch-action:none;background:#fcfcff}
+.opt{background:#f8f8ff;border:1px solid #ebeafc;border-radius:12px;padding:12px;margin:8px 0;display:flex;align-items:center;cursor:pointer;font-size:16px;color:#101828;font-weight:400}
+@media print{button,.noprint{display:none!important}body{background:#fff}.card{border:0;box-shadow:none;animation:none}}
+</style></head><body><main id="m">Loading…</main>
+<script>
+const h = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const $$ = n => '$' + Number(n || 0).toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2});
+const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const fd = d => { const [y, m, day] = String(d || '').slice(0, 10).split('-').map(Number); return m ? `${MON[m - 1]} ${day}, ${y}` : h(d); };
+const money = n => Math.round(Number(n || 0) * 100) / 100;
+const [, page, token] = location.pathname.split('/');
+const post = (url, body) => fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body || {})});
+let D, pad;
+
+async function requestForm() {
+  const co = await (await fetch('/api/public/company')).json(); document.title = co.name;
+  m.innerHTML = `<div class="card"><h1>${h(co.name)}</h1><p class="mute">Tell us what you need and we will get back to you shortly.</p>
+    <form id="f"><label>Your name</label><input name="name" required><label>Phone (we will call or WhatsApp you)</label><input name="phone" type="tel" required>
+    <label>What do you need help with?</label><select name="service"><option>AC or heating repair</option><option>Plumbing</option><option>New installation</option><option>Maintenance plan</option><option>Something else</option></select>
+    <label>Describe the problem</label><textarea name="message" rows="3"></textarea><label>Address</label><input name="address">
+    <p class="err" id="e"></p><button>Request service</button></form>${co.phone ? `<p class="mute" style="text-align:center">Or call us: <a href="tel:${h(co.phone)}">${h(co.phone)}</a></p>` : ''}</div>`;
+  f.onsubmit = async ev => { ev.preventDefault(); const r = await post('/api/public/lead', Object.fromEntries(new FormData(f)));
+    if (!r.ok) return e.textContent = (await r.json()).error; m.innerHTML = `<div class="card"><h1>${h(co.name)}</h1><p class="ok">Thank you! We received your request and will contact you shortly.</p></div>`; };
+}
+
+function totals() { // same maths as the server, with the add-ons the customer ticked
+  const picked = [...document.querySelectorAll('[data-opt]:checked')].map(c => Number(c.dataset.opt));
+  const live = D.items.filter((it, i) => !it.optional || picked.includes(i));
+  const sub = money(live.reduce((s, i) => s + i.qty * i.price, 0)), disc = Math.min(D.discount || 0, sub);
+  const tax = money(live.filter(i => i.taxable).reduce((s, i) => s + money(i.qty * i.price * D.tax_rate), 0));
+  return { picked, sub, disc, tax, total: money(sub - disc + tax) };
+}
+function drawTotals() {
+  const pending = D.kind === 'estimate' && D.status === 'sent', t = pending ? totals() : { sub: D.subtotal, disc: D.discount, tax: D.tax, total: D.total };
+  tot.innerHTML = `<tr><td class="mute">Subtotal</td><td>${$$(t.sub)}</td></tr>${t.disc ? `<tr><td class="mute">Discount</td><td>-${$$(t.disc)}</td></tr>` : ''}<tr><td class="mute">Tax</td><td>${$$(t.tax)}</td></tr>
+    <tr><td><b>Total</b></td><td><b>${$$(t.total)}</b></td></tr>${D.kind === 'invoice' && D.paid ? `<tr><td>Paid</td><td>${$$(D.paid)}</td></tr><tr><td><b>Balance due</b></td><td><b>${$$(D.total - D.paid)}</b></td></tr>` : ''}`;
+  const b = document.getElementById('ab'); if (b) b.textContent = `Approve estimate · ${$$(t.total)}`;
+}
+async function load() {
+  if (page === 'request') return requestForm();
+  const r = await fetch('/api/public/' + token); D = await r.json();
+  if (!r.ok) return m.innerHTML = '<div class="card">This link is not valid.</div>';
+  const due = D.total - D.paid, isEst = D.kind === 'estimate', pending = isEst && D.status === 'sent';
+  const justPaid = new URLSearchParams(location.search).get('paid');
+  const base = D.items.filter(i => !i.optional), opts = D.items.map((it, i) => ({...it, i})).filter(i => i.optional);
+  document.title = `${isEst ? 'Estimate' : 'Invoice'} from ${D.company}`;
+  m.innerHTML = `<div class="card"><h1>${h(D.company)}</h1><div class="mute">${isEst ? 'Estimate' : 'Invoice'} #${D.id} · ${fd(D.created)}${isEst && D.valid_until ? ' · valid until ' + fd(D.valid_until) : ''}${!isEst && D.due_date ? ' · due ' + fd(D.due_date) : ''}</div>
+    <p><b>${h(D.customer.name)}</b><br>${h(D.customer.address)} ${h(D.customer.city)} ${h(D.customer.zip)}</p>
+    <table>${base.map(i => `<tr><td>${h(i.desc)}${i.qty !== 1 ? ` × ${i.qty}` : ''}</td><td>${$$(i.qty * i.price)}</td></tr>`).join('')}</table>
+    ${opts.length && pending ? `<p style="margin-bottom:4px"><b>Optional add-ons</b> <span class="mute">tick any you would like</span></p>${opts.map(o => `<label class="opt"><input type="checkbox" data-opt="${o.i}" onchange="drawTotals()"><span style="flex:1">${h(o.desc)}</span><b>+${$$(o.qty * o.price)}</b></label>`).join('')}` : ''}
+    <table id="tot" style="margin-top:8px"></table>${D.notes ? `<p class="mute">${h(D.notes)}</p>` : ''}${D.terms ? `<p class="mute" style="font-size:12px">${h(D.terms)}</p>` : ''}</div>
+    <div class="card" id="act">${
+      isEst ? (pending ? `<p style="margin-top:0">To approve, sign below and type your name.</p><canvas class="sig" id="sg"></canvas><input id="sig" placeholder="Full name" autocomplete="name">
+          <button id="ab" onclick="approve()">Approve estimate</button><button class="ghost" onclick="decline()">No thanks, decline</button><p class="err" id="e"></p>`
+        : `<div class="ok">${D.status === 'approved' || D.status === 'converted' ? `Approved${D.signature ? ' by ' + h(D.signature) : ''}. Thank you! We will be in touch to schedule the work.` : 'This estimate is ' + h(D.status) + '.'}</div>`)
+      : D.status === 'paid' ? '<div class="ok">Paid in full. Thank you!</div>' : D.status === 'void' ? '<div class="ok">This invoice was cancelled.</div>'
+      : justPaid ? '<div class="ok">Payment received. Thank you! (Bank payments can take 3 to 5 days to clear.)</div>'
+      : D.online ? `<button onclick="pay()">Pay ${$$(due)}</button><p class="mute">Card, Apple Pay, Google Pay, bank transfer (ACH) or Klarna. Secure checkout by ScanPay.</p><p class="err" id="e"></p>`
+      : '<p class="mute">Online payment is not set up yet. Please contact our office.</p>'}
+      <button class="ghost noprint" onclick="print()">Print or save as PDF</button>
+      ${D.company_phone ? `<p class="mute noprint" style="text-align:center;margin-bottom:0">Questions? Call <a href="tel:${h(D.company_phone)}">${h(D.company_phone)}</a></p>` : ''}</div>`;
+  drawTotals();
+  const c = document.getElementById('sg');
+  if (c) { const b = c.getBoundingClientRect(); c.width = b.width * 2; c.height = b.height * 2; const x = c.getContext('2d'); x.scale(2, 2); x.lineWidth = 2.2; x.lineCap = 'round'; let on = false; pad = { used: false, c };
+    const pt = ev => { const q = c.getBoundingClientRect(); return [ev.clientX - q.left, ev.clientY - q.top]; };
+    c.onpointerdown = ev => { on = true; pad.used = true; c.setPointerCapture(ev.pointerId); x.beginPath(); x.moveTo(...pt(ev)); };
+    c.onpointermove = ev => { if (on) { x.lineTo(...pt(ev)); x.stroke(); } }; c.onpointerup = c.onpointercancel = () => on = false; }
+}
+async function approve() {
+  if (!sig.value.trim()) return e.textContent = 'Please type your full name.';
+  const r = await post(`/api/public/${token}/approve`, {signature: sig.value, selected: totals().picked, img: pad && pad.used ? pad.c.toDataURL('image/png') : null});
+  if (!r.ok) return e.textContent = (await r.json()).error; load();
+}
+async function decline() {
+  const reason = prompt('Sorry to hear that. Would you tell us why? (optional)'); if (reason === null) return;
+  const r = await post(`/api/public/${token}/decline`, {reason}); if (!r.ok) return e.textContent = (await r.json()).error; load();
+}
+async function pay() {
+  const r = await post(`/api/public/${token}/pay`); const d = await r.json();
+  if (!r.ok) return e.textContent = d.error; location.href = d.url;
+}
+load();
+</script></body></html>
