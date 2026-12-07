@@ -1,0 +1,7 @@
+.env
+data.db*
+uploads/
+node_modules
+FIRST_LOGIN.txt
+.DS_Store
+.claude/

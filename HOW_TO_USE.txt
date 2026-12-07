@@ -1,0 +1,245 @@
+HOME SERVICE BUSINESS SOFTWARE - HOW TO USE IT
+==============================================
+A field service app for a home services business: leads, estimates, scheduling, jobs,
+invoices, payments and reports. No monthly software fee. Payments run through ScanPay.
+
+Logins are in LOGIN_DETAILS.txt.
+
+
+1. START THE APP (2 MINUTES)
+----------------------------
+You need Node.js version 22.5 or newer. Get it free from https://nodejs.org (choose "LTS").
+
+  Mac:      double-click  start.command
+            (first time: right-click it -> Open, because it was downloaded)
+  Windows:  double-click  start.bat
+  Or, in a terminal inside this folder, type:   node server.js
+
+Then open  http://localhost:3000  in a browser and sign in.
+Leave the black window open while you use the app. Close it to stop the app.
+
+Nothing else to install. All data is kept in one file in this folder called data.db.
+Back that file up regularly (copy it somewhere safe). Job photos are in the "uploads" folder.
+
+
+2. HOW THE BUSINESS FLOWS THROUGH THE APP
+-----------------------------------------
+  Lead comes in (WhatsApp, phone, website form)
+     -> office assigns it to someone
+     -> estimate is built and sent to the customer
+     -> customer approves it on their phone
+     -> a job appears, ready to schedule
+     -> office gives it a date and a technician
+     -> technician does the work (checklist, photos, notes, customer signature)
+     -> invoice
+     -> payment (Tap to Pay, QR code, pay link, cash or check)
+     -> the owner sees it in Payments and Reports
+
+The menu is on the left. The arrow at the bottom collapses it to icons. On a phone, tap the
+three lines at the top left.
+
+
+3. WHAT EACH SCREEN IS FOR (OFFICE AND OWNER)
+---------------------------------------------
+Home         What needs attention today: new leads to assign, follow-ups due, estimates the
+             customer has not answered, overdue invoices.
+Leads        Every enquiry, as a board: New -> Contacted -> Quoted -> Won / Lost.
+             Open a lead to see the conversation, assign it, reply on WhatsApp, create an
+             estimate or book a job.
+Schedule     Today's jobs, one column per technician. "Needs scheduling" lists jobs with no
+             date or technician yet.
+Jobs         Every job and its status.
+Estimates    Build and track estimates. "+ New estimate" works without a job.
+Invoices     All invoices, what is owed and what is overdue (red date).
+Customers    Contact details, job history, what they have spent and what they owe.
+Payments     Every payment and refund, who collected it, and how. "Export CSV" for your
+             accountant. The owner can refund card payments here.
+Price book   Your standard services and parts with prices. These appear in the estimate and
+             invoice builder so everyone quotes the same price.
+Expenses     Parts, fuel and other costs.
+Reports      (Owner only) Money collected, profit, leads won, where leads come from, each
+             technician's numbers, how customers paid, money owed to you.
+Team         Add people, set their role, and set how each technician takes payment.
+Settings     (Owner only) Business name, message wording, review link, connection status.
+
+
+4. LEADS FROM WHATSAPP
+----------------------
+There are two ways to work. Pick one.
+
+A) Simple (works today, nothing to set up)
+   - A customer messages your business WhatsApp.
+   - In the app: Leads -> "+ New lead". Paste their message, add their name and number.
+   - Assign the lead. Whoever owns it clicks "Reply on WhatsApp". WhatsApp opens on their
+     phone or computer with the message already written. They press send.
+   - Paste the customer's answers into the lead ("Save as customer message") so the whole
+     conversation is in one place.
+
+B) Automatic (needs the WhatsApp Business Cloud API from Meta)
+   - Every new WhatsApp chat creates a lead by itself, with the message inside.
+   - Setup is in part 7 below. This was tested with simulated WhatsApp messages only. It has
+     not been tested with a live Meta account yet.
+
+Leads from your website: share the link  YOUR-ADDRESS/request . Whatever a visitor fills in
+becomes a lead with the source "Web form".
+
+
+5. ESTIMATES
+------------
+- Start one from a lead ("+ Estimate"), from a customer, from a job, or from the Estimates page.
+- Pick items from the price book or type your own. Set quantity and price.
+- "Tax" tick: charge sales tax on that line.
+- "Add-on" tick: an optional upgrade. It is not in the total. The customer can tick it on
+  their page and the total updates.
+- Add a discount in dollars, a note, and a "valid until" date.
+- "Send to customer" opens WhatsApp, text or email with the link ready.
+- The customer opens the link, picks add-ons, signs with a finger and approves. Or they decline
+  and tell you why.
+- When they approve: the lead becomes Won and a job is created under "Needs scheduling".
+- If they said yes by phone, use "Approved in person".
+- "Make invoice" turns the estimate into an invoice.
+
+
+6. TAKING PAYMENT - TWO KINDS OF TECHNICIAN
+-------------------------------------------
+In Team, each technician is set to one of these:
+
+A) HAS THE SCANPAY APP
+   - On the job, tap "Collect". The first button is "Tap to Pay in ScanPay".
+   - It opens the invoice in the ScanPay app on the technician's phone. The customer taps
+     their card or phone on it. No card reader.
+   - One-time setup: the owner links the technician to their ScanPay team member
+     (Team -> Edit -> "ScanPay team member").
+
+B) DOES NOT HAVE THE SCANPAY APP
+   - Tap "Collect". A QR code appears on the technician's phone.
+   - The customer points their own phone camera at it and pays on ScanPay's secure page
+     (card, Apple Pay, Google Pay, bank transfer or Klarna).
+   - Or tap "Send pay link" to send it by WhatsApp or text.
+   - Cash, check and bank transfer are recorded with one tap.
+
+Both kinds: the Collect screen checks ScanPay every few seconds and closes by itself when the
+payment arrives. "Check payment" on an invoice does the same on demand.
+Every payment is saved against the invoice, the job, the customer and the person who collected it.
+
+Connecting ScanPay (once):
+  1. Ask ScanPay for an API token (support@goscanpay.com).
+  2. Copy the file ".env.example" to ".env" and fill in:
+       SCANPAY_HOST    https://api.stg.scanpay.sg for testing, https://api.scanpay.tech for real money
+       SCANPAY_TOKEN   your token
+  3. Restart the app. Settings should now show "ScanPay connected".
+  4. For payments to appear instantly, add the webhook (part 7).
+Without ScanPay the app still works, with cash, check and transfer only.
+
+
+7. PUTTING IT ONLINE (SO PHONES AND CUSTOMERS CAN REACH IT)
+-----------------------------------------------------------
+"localhost" only works on the computer running the app. For technicians' phones and customer
+links you need a public web address.
+
+  - Put this folder on a small server (any host that runs Node.js) with HTTPS.
+  - In .env set   BASE_URL=https://your-address.com
+  - Keep data.db and the uploads folder on a disk that is not wiped on restart.
+
+Then, in .env:
+  ScanPay webhook    In ScanPay -> Integrations add  https://your-address.com/webhooks/scanpay
+                     and copy its secret into  SCANPAY_WEBHOOK_SECRET
+  WhatsApp (auto)    In Meta -> WhatsApp -> Configuration set the callback URL to
+                     https://your-address.com/webhooks/whatsapp , subscribe to "messages", and set:
+                       WHATSAPP_VERIFY_TOKEN   any word you choose (type the same in Meta)
+                       WHATSAPP_APP_SECRET     your Meta app secret
+                       WHATSAPP_TOKEN and WHATSAPP_PHONE_ID   only if replies should be sent
+                                                              from the business number
+Settings -> Connections shows which of these are working.
+
+
+8. FOR TECHNICIANS (PHONE)
+--------------------------
+- Open the app address in the phone browser and sign in. Add it to the home screen
+  (Share -> "Add to Home Screen") so it opens like an app.
+- "My Day" lists your jobs. Tap one.
+- "On my way" -> tells the customer by WhatsApp or text.
+- "Start job" -> tick the checklist, add before and after photos, write notes.
+- "Mark complete" -> the customer signs on your phone.
+- "+ Invoice" -> add items from the price book -> "Collect".
+- "My Leads" shows leads the office gave you. You can reply and build an estimate on site.
+- A technician only sees their own jobs, leads and collections.
+
+
+9. GOOD TO KNOW
+---------------
+- Sales tax is 8.25% (Texas). Change TAX_RATE in .env, for example 0.07 for 7%.
+- A discount comes off after tax is worked out on the full price. This matches how ScanPay
+  calculates it, so the app and ScanPay always show the same total.
+- Repeat jobs: set "Repeat" on a job (every 1, 3, 6 or 12 months). When it is completed, the
+  next visit is booked automatically.
+- If two jobs overlap for the same technician, the app warns you but still saves.
+- Refunds: card payments are refunded from Payments (owner only). Cash and check refunds are
+  done by hand.
+- Messages (WhatsApp, text, email) are sent from your own phone or computer. The app writes
+  the message and opens the right app. Change the wording in Settings.
+
+IF YOU ALSO USE THE SCANPAY APP (SYNC)
+--------------------------------------
+This app is your main system. The ScanPay app is your backup, for example on a day this app
+cannot be reached. Anything done in the ScanPay app is brought in here by the sync:
+customers, invoices, payments, refunds and jobs. They are tagged "ScanPay" so you can tell.
+- It runs by itself when the app starts and then every 15 minutes (last 7 days).
+- To run it now, or for a longer period: Settings -> Sync from ScanPay -> Sync now.
+- It never adds anything twice and never deletes anything, so press it as often as you like.
+- Money taken outside ScanPay (cash, check, Zelle, bank transfer): record it on the invoice
+  with Collect. The app then closes the invoice in ScanPay too, so nobody can pay it twice.
+  If only part was paid, ScanPay is told to charge just the balance.
+- Voiding an invoice here also deletes it in ScanPay, so its pay link stops working.
+- The full list of what works, what does not and what to do instead is in
+  SCANPAY_SYNC_AND_USE_CASES.txt.
+
+FINDING YOUR WAY AROUND
+-----------------------
+- Search: press Cmd+K (Ctrl+K on Windows) or the search box at the top. It finds customers, jobs, estimates,
+  invoices and leads, and jumps to any screen.
+- New: the "+ New" button (the round + button on a phone) creates a lead, customer, job, estimate, invoice or expense.
+- On a phone the menu is at the bottom of the screen, and lists turn into cards that are easy to tap.
+
+CUSTOMERS
+---------
+- Each customer has a profile: phones, email, company, residential or commercial, billing address, how they found
+  you, tags and notes, with their jobs, invoices and payments beside it.
+- A customer can have several service addresses (home, rental, office). Add them on the customer's page.
+- Tags (for example "VIP" or "Landlord") let you filter the list with one tap. Export downloads the list as a CSV file.
+- Archive hides a customer but keeps their history. Delete only removes a customer who has no jobs, invoices or
+  payments; otherwise they are archived, so your records stay complete.
+
+PRICE BOOK
+----------
+- Every item can have a description, tags and your cost (used to show your margin). Use the pencil to edit and the
+  bin to delete. Deleting an item never changes estimates or invoices that were already made.
+- In the estimate and invoice builder, the bin at the end of a line removes that line.
+
+TEAM AND ACCESS
+---------------
+- Team > Add team member: name, job title, email and a temporary password.
+- Pick a role (Technician, Office admin, Owner), then tick or untick the areas that person may open: leads,
+  customers, jobs and schedule, estimates and invoices, payments, price book, expenses, reports, refunds, team,
+  settings. "Reset to the role's usual access" puts it back.
+- Owners can always open everything, and there must always be at least one active owner.
+- Untick "This person can sign in" to switch off a login without losing their history.
+
+NOT INCLUDED YET
+----------------
+- Automatic text or email reminders (reminders are one click from Home, but a person sends them).
+- Deposits on estimates, inventory counts, GPS tracking, QuickBooks sync.
+- A native app in the App Store. The web app works on any phone browser.
+
+
+10. IF SOMETHING GOES WRONG
+---------------------------
+"node is not recognized" / "command not found"   Install Node.js from nodejs.org, then try again.
+"address already in use"                         The app is already running, or another program
+                                                 uses the port. Add  PORT=3001  to .env.
+Forgot the owner password                        Another owner can reset it in Team. If there is
+                                                 no other owner, restore your backup of data.db.
+Card payments are off                            SCANPAY_TOKEN is missing in .env (Settings shows it).
+Payment made but invoice still open              Open the invoice -> "Check payment".
+Invoice or customer made in ScanPay is missing    Settings -> Sync from ScanPay -> Sync now.
+Customer says the link does not open             BASE_URL is still localhost. See part 7.

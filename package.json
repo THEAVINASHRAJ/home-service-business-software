@@ -1,0 +1,1 @@
+{ "name": "home-service-business-software", "version": "1.0.0", "private": true, "description": "Open-source field service management software for home service businesses, with ScanPay payments", "scripts": { "start": "node server.js" }, "engines": { "node": ">=22.5" } }

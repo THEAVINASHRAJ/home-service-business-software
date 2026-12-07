@@ -1,0 +1,330 @@
+HOME SERVICE FSM + SCANPAY: HOW THE SYNC WORKS, AND 64 REAL-LIFE CASES
+================================================================
+
+The app is your main system. ScanPay takes the payment, and is your backup when
+the app is not reachable. This file explains how the two stay in step, what
+ScanPay's API lets us do, what it does not, and what to do in each case.
+
+Every case is marked:
+
+  [WORKS]     handled by the app today
+  [SYNC]      handled by "Sync from ScanPay" (button, or the automatic run)
+  [BY HAND]   ScanPay's API cannot do it; the workaround is written next to it
+  [NOT BUILT] ScanPay's API can do it, but this app does not yet
+
+"Tested" means I ran it against the ScanPay sandbox. Where something is not
+tested, it says so.
+
+
+PART 1. HOW THE SYNC WORKS
+--------------------------
+
+There are three ways information comes back from ScanPay into the app.
+
+1. The webhook (instant).
+   ScanPay calls the app the moment a customer pays an invoice. This only
+   happens for invoices that the app created or edited through the API. Invoices
+   made only inside the ScanPay app do not send a payment webhook. This is
+   ScanPay's rule, written in their guide.
+
+2. "Check payment" on one invoice.
+   The app asks ScanPay about that one invoice and records any payment it has
+   not seen yet.
+
+3. Sync from ScanPay (new).
+   Settings -> Sync from ScanPay -> Sync now. It also runs by itself 4
+   seconds after the app starts and then every 15 minutes, for the last 7
+   days. (Change with SCANPAY_SYNC_MINUTES in .env. 0 turns the automatic run
+   off.) Owner and office logins can press the button.
+
+What one sync does, in order:
+
+   a. Customers. Reads ScanPay's customer list. A customer the app already knows
+      by ScanPay id is skipped. One with the same phone or email as an app
+      customer is linked to that customer, not added twice. Anyone else is
+      added and tagged "ScanPay".
+      (ScanPay cannot filter customers by date. So the 7, 30 and 90 day syncs
+      only bring in customers who are on a new invoice or job. "Everything"
+      brings in the whole list.)
+
+   b. Invoices. Reads ScanPay's invoice list.
+      - Not in the app yet: it is added with its line items, tax, discount,
+        customer and ScanPay invoice number, and tagged "ScanPay".
+      - Already in the app and now paid in ScanPay: the payment is recorded.
+      - Already in the app and the total was changed in the ScanPay app (the
+        technician added a part): The app takes ScanPay's lines and total.
+      - Every older unpaid the app invoice is also checked one by one, so a
+        payment is never missed because the invoice is older than the range.
+
+   c. Payments. Each ScanPay payment has its own id (like SP261130-08006).
+      The app stores that id and refuses to store the same id twice. That is why
+      it is safe to press Sync as often as you like, and why a webhook plus a
+      sync never count the same money twice. The payment keeps its real date
+      from ScanPay, so reports land in the right month.
+
+   d. Refunds. Looks for payments ScanPay shows as refunded that the app has no
+      refund for, and records the refund.
+
+   e. Jobs. Jobs made in the ScanPay app are added with title, description,
+      schedule, status and customer. If ScanPay has the job linked to an
+      invoice, the app links them too, so the payment still shows against the
+      job and the customer. If the ScanPay assignee is linked to an app
+      technician (Team -> Edit), the job goes on that technician's schedule.
+
+   The result line under the button tells you how many of each were added,
+   and lists anything that needs a human look.
+
+What the sync never does: it never deletes anything in the app, never changes
+anything in ScanPay, and never touches a paid or cancelled invoice.
+
+Sandbox test: an empty the app pulled in 45 invoices, 31 payments, 45 jobs and
+13 new customers (7 more were matched to existing ones) in about a minute.
+A second run added nothing.
+
+
+PART 2. YOUR QUESTION: INVOICE MADE IN THE APP, MONEY SETTLED OUTSIDE SCANPAY
+---------------------------------------------------------------------------
+
+You are right that this is the weak spot. If nobody tells ScanPay, ScanPay
+still shows the invoice as unpaid and its pay link still works, so the
+customer could pay a second time.
+
+What ScanPay offers for this: one call, "mark paid". It records cash, check,
+bank transfer or "other" on an invoice. Its limits:
+   - It is all or nothing. You cannot tell it an amount.
+   - Only the ScanPay team member who created the invoice can do it.
+   - It sends no webhook.
+   - The money never appears in a ScanPay payout, because ScanPay never held it.
+
+What the app does with that:
+   - Full amount paid outside (cash, check, Zelle, Venmo, bank transfer,
+     another card machine): open the invoice -> Collect -> Cash / check /
+     transfer / other. The app records it and marks the invoice paid in ScanPay
+     with the same method. Both systems agree and the pay link stops working.
+     Tested.
+   - Part paid outside, the rest by card: record the part in the app. The app then
+     rewrites the ScanPay invoice to one line, "Balance of invoice #14
+     (100.00 of 216.50 already paid)", so the customer is only charged what
+     is left. Tested: $216.50 invoice, $100 cash, ScanPay then asked for
+     $116.50.
+   - Paid outside and nobody recorded it: both systems show it unpaid. No
+     software can know about cash nobody typed in. The Reports page lists
+     unpaid invoices by age, so these stand out.
+
+
+PART 3. WHAT SCANPAY'S API CAN AND CANNOT DO
+---------------------------------------------
+
+CAN DO (and the app uses it unless marked)
+   Customers: create, edit, list, search by name / phone / email, addresses.
+   Invoices: create, edit, delete, list, read with lines and payments,
+      mark paid offline, download PDF (not used).
+   Collecting: pay link, Tap to Pay link into the ScanPay app, embedded card
+      form inside your own page (not used; ScanPay must approve your web
+      address first).
+   Payments: list, read one, receipt PDF (not used).
+   Refunds: start a full or part refund on a ScanPay payment.
+   Jobs: create, edit, delete, list, link to an invoice. The app only reads them.
+   Catalog: items, taxes, service charges. The app uses taxes only.
+   Team: list members. Read tip / fee / discount settings (not used).
+   Payouts: list, read, read the lines inside one (not used yet).
+   Disputes: list. Estimates: read only.
+   Webhooks: payment complete, refund done, dispute opened.
+
+CANNOT DO
+   - Record a part payment, or an offline payment with an amount.
+   - Undo a "mark paid".
+   - Edit, delete or mark paid an invoice from a member who did not create it.
+   - Edit or delete an invoice once it is paid or a payment has started.
+   - Create, edit or send an estimate.
+   - Answer a dispute (only in the ScanPay app).
+   - Set up the webhook address (only on the ScanPay website).
+   - Send a webhook for: invoices made only in the app, offline payments,
+     new or changed customers, jobs, or refunds started in the app.
+   - Tell you what was deleted. A deleted record just stops appearing.
+   - Filter customers or jobs by "changed since".
+   - Create a payout, or change tip / fee settings.
+
+FOUND WHILE TESTING THE SANDBOX (worth passing to the ScanPay team)
+   - List pages start at 0, not 1. Asking for page 1 skips the first page.
+   - A page size above 25 returns an empty list with no error.
+   - Reading an invoice that was deleted returns a 500 error, not "not
+     found".
+   - GET /connect/v1/payments with startDate and endDate returns a 500
+     error. This is the exact call the guide recommends for finding payments
+     on app-made invoices. The app works around it by reading invoices instead.
+   - A discount is refused unless discount and discountPercentage are both
+     sent and agree.
+
+
+PART 4. THE 64 CASES
+---------------------
+
+A. Customers
+
+ 1 [WORKS] Customer added in the app. Sent to ScanPay the first time they get
+   an invoice.
+ 2 [SYNC]  Customer added in the ScanPay app. Comes into the app, tagged ScanPay.
+ 3 [SYNC]  The same person is added in both, same phone or email. Linked as
+   one customer. Tested.
+ 4 [BY HAND] The same person in both with a different phone and email. The app
+   cannot know they are one person, so there are two. Edit one to match and
+   use the other from then on. There is no merge button yet.
+ 5 [WORKS] Customer edited in the app. ScanPay gets the change with the next
+   invoice.
+ 6 [NOT BUILT] Customer edited in ScanPay (new phone or address). The app keeps
+   its own details, because the app is the main system. ScanPay's API can give
+   us the new details, so "update from ScanPay" can be added if you want it.
+ 7 [BY HAND] Customer deleted in ScanPay. The API does not report deletions.
+   They stay in the app, which is normally what you want.
+ 8 [SYNC]  ScanPay invoice with no customer on it. Filed under one customer
+   called "Walk-in (ScanPay)". Not tested; the sandbox had none.
+ 9 [SYNC]  ScanPay has two records for one person. Both are pointed at the
+   one the app customer.
+10 [WORKS] A customer with several addresses. The app keeps one; ScanPay's
+   first service address is the one used.
+
+B. Invoices
+
+11 [WORKS] Invoice made in the app, paid by pay link. Webhook marks it paid.
+12 [WORKS] Invoice made in the app, paid by Tap to Pay in the ScanPay app.
+   Webhook marks it paid, under the technician who owns it.
+13 [SYNC]  Invoice made in the ScanPay app, unpaid. Comes in as open. Tested.
+14 [SYNC]  Invoice made and paid in the ScanPay app. Comes in as paid, with
+   the payment and its method. Tested.
+15 [SYNC]  the app invoice, technician adds a part in the ScanPay app, then
+   collects. The app takes the new lines and total, then records the payment.
+   Built; not tested, because it needs a person in the ScanPay app.
+16 [WORKS] the app invoice edited in the app before payment. ScanPay copy updated.
+17 [WORKS] An invoice that came from ScanPay cannot be edited in the app. Edit
+   it in ScanPay and sync. This stops the two tax calculations disagreeing.
+18 [BY HAND] the app invoice deleted in the ScanPay app. "Everything" sync
+   lists it under "Check these". Cancel (void) it in the app; the app notices it
+   is already gone from ScanPay. Tested.
+19 [WORKS] Invoice cancelled (voided) in the app after it went to ScanPay. The app
+   deletes the ScanPay copy, so the pay link and Tap to Pay stop working.
+   Tested. Before deleting, the app asks ScanPay whether it was just paid. If
+   it was, the payment is recorded and the cancel is refused (tested); refund
+   it from Payments instead. If a customer is paying at that very moment,
+   the app asks you to wait a minute. If ScanPay cannot be reached, the invoice
+   stays open in both, so the two never disagree.
+20 [BY HAND] Unpaid ScanPay-made invoice deleted in ScanPay. It stays open
+   in the app. Cancel it in the app.
+21 [WORKS] Discount on an app invoice. ScanPay total matches to the cent.
+   Tested ($469.94).
+22 [SYNC]  Discount given in the ScanPay app. Comes in as a discount.
+23 [SYNC]  Service charge or service fee added in ScanPay. Comes in as its
+   own line. Not tested; the sandbox had none.
+24 [SYNC]  A different tax rate used in ScanPay. The app keeps ScanPay's tax
+   amount for that invoice and does not recalculate it.
+25 [WORKS] Tip left by the customer. Stored as a tip, not as part of the
+   invoice. Shows on the Payments page.
+26 [BY HAND] Invoice number. The app uses #12; ScanPay uses its own
+   IN-1796024494-214. The API does not let us choose ScanPay's number. The app
+   sends its number as the reference, and shows ScanPay's number on invoices
+   that came from there.
+27 [SYNC]  Invoice made in ScanPay by a technician who has no the app login.
+   Comes in with no "collected by" name. Link the technician in Team -> Edit.
+
+C. Payments
+
+28 [WORKS] Card, Apple Pay, Google Pay, ACH or Klarna on the pay link.
+29 [WORKS] The webhook never arrives (internet down, tunnel off). The next
+   automatic sync picks it up within 15 minutes. "Check payment" does it now.
+30 [WORKS] The webhook arrives twice. ScanPay retries up to 5 times. Counted
+   once.
+31 [WORKS] Webhook and sync both see the same payment. Counted once.
+32 [WORKS] Cash for the full amount, recorded in the app. Marked paid in
+   ScanPay. Tested.
+33 [WORKS] Check, bank transfer, Zelle, Venmo or another card machine, full
+   amount. Record as check / transfer / other. Marked paid in ScanPay.
+34 [WORKS] Part cash, rest by card. ScanPay is told to charge the balance
+   only. Tested.
+35 [BY HAND] Part cash, rest still owed. ScanPay cannot store a part
+   payment. The app is right ("partial"); ScanPay shows it unpaid until the
+   balance is settled.
+36 [SYNC]  Cash recorded inside the ScanPay app instead of the app. Sync brings
+   it in as cash. Tested; this is how your $21.65 payment was recorded.
+37 [BY HAND] Paid outside ScanPay and never recorded anywhere. Unpaid in
+   both. See Part 2.
+38 [BY HAND] Customer pays twice (cash to the technician, then the link).
+   The app records the card payment; refund it from the Payments page. Recording
+   cash straight away closes the link and prevents this.
+39 [BY HAND] Cash marked paid by mistake. ScanPay has no undo. Make a new
+   invoice.
+40 [WORKS] Cash payment on an invoice a technician owns in ScanPay. The app
+   uses that technician's ScanPay member automatically.
+41 [BY HAND] A card payment is in progress and someone records cash. ScanPay
+   refuses (409). Wait a minute and press Check payment.
+42 [WORKS] Payment fails or is cancelled. Nothing is recorded.
+43 [BY HAND] ACH that bounces days later. ScanPay sends no webhook for it.
+   It shows in the payout lines as a return. Record it by hand for now.
+44 [BY HAND] Deposit before the job. Make a separate invoice for the deposit.
+   ScanPay has no part payments.
+45 [BY HAND] One payment covering several invoices. Not possible in ScanPay.
+   Put the work on one invoice.
+
+D. Refunds and disputes
+
+46 [WORKS] Owner refunds a card payment from the app, full or part. The
+   webhook records it. Built; the live refund webhook is not yet tested.
+47 [SYNC]  Refund started inside the ScanPay app. ScanPay sends no webhook
+   for it. Sync records it as a full refund. Not tested (the sandbox has no
+   refunded payments), and a part refund would be recorded as full. Check
+   the amount after the first real one.
+48 [BY HAND] Refund of cash or a check. Money handed back by hand. Record it
+   as an expense or note; ScanPay cannot refund money it never held.
+49 [WORKS] Dispute opened by the customer's bank. Shown on the Payments page.
+50 [BY HAND] Answering a dispute. Only possible in the ScanPay app, before
+   the date shown.
+
+E. Jobs
+
+51 [WORKS] Job made in the app. Stays in the app. It is not sent to ScanPay,
+   because your technicians work from the app.
+52 [SYNC]  Job made in the ScanPay app. Comes in with schedule and status.
+   Tested (45 jobs).
+53 [SYNC]  ScanPay job that is linked to an invoice. The link is kept, so
+   the payment shows on the job and the customer. Tested.
+54 [SYNC]  Job status changed in the ScanPay app. Updated on the next sync.
+55 [BY HAND] Job deleted in ScanPay. Not reported. Cancel it in the app.
+56 [NOT BUILT] Showing the app jobs inside the ScanPay app, for technicians who
+   want to work there. ScanPay's API can create and assign jobs. Say the word
+   if you want this "hybrid" way of working.
+57 [BY HAND] ScanPay job assigned to several technicians. The app has one
+   technician per job. The first linked one gets it; the others are written
+   in the notes.
+
+F. Estimates, price book, team
+
+58 [BY HAND] Estimate made in ScanPay. The API can only read estimates, and
+   only on a ScanPay plan that includes them. Not imported. Make estimates in
+   the app.
+59 [BY HAND] Sending an app estimate into ScanPay. Not possible; the API
+   cannot create estimates. Not needed: once approved, the invoice goes over.
+60 [NOT BUILT] Price book in the ScanPay app. ScanPay's catalog API can hold
+   it, so technicians could pick the same items there. Not sent today.
+61 [BY HAND] New technician. Add them in ScanPay (their app login) and in
+   the app, then link the two in Team -> Edit. The API cannot create members.
+62 [WORKS] Technician with no ScanPay app. Uses the QR code or pay link,
+   under the office member.
+
+G. Money in the bank, and running the app
+
+63 [NOT BUILT] Matching bank deposits to jobs. ScanPay's payout API lists
+   every payment, fee and refund inside each deposit, and each one can be
+   traced back to an app invoice. A "Payouts" page is a good next step.
+64 [WORKS] the app was down for a day and the team worked in the ScanPay app.
+   Start the app. Four seconds later it syncs the last 7 days. For a longer
+   gap, pick 30 or 90 days, or Everything, and press Sync now.
+
+Other things worth knowing
+   - Switching from the sandbox to live: use a clean database. Sandbox ids do
+     not exist in live.
+   - Restoring an old backup of data.db: run Sync -> Everything afterwards.
+     Anything made since the backup comes back from ScanPay.
+   - Two computers running the app on the same ScanPay team will each import
+     the other's invoices as "ScanPay" invoices. Run one copy.
+   - ScanPay's sync cannot bring back things ScanPay never had: leads,
+     estimates, job photos, checklists, signatures, expenses. Back up data.db
+     and the uploads folder.

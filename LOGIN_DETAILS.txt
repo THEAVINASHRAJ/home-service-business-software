@@ -1,0 +1,48 @@
+HOME SERVICE FSM - LOGIN DETAILS
+========================
+
+Open the app in a browser:   http://localhost:3000
+(If you set PORT in the .env file, use that number instead of 3000.)
+
+All four demo accounts use the same password:   HomeDemo#2026
+
+  ROLE                 EMAIL (LOGIN)        WHO IT IS       WHAT THEY CAN DO
+  -------------------  -------------------  --------------  ---------------------------------------------
+  Owner                owner@demo.local     Alex Owner      Everything: reports, refunds, settings, team
+  Office (admin)       office@demo.local    Dana Office     Leads, schedule, customers, estimates,
+                                                            invoices, payments, price book
+  Technician WITH      mike@demo.local      Mike Torres     His own jobs and leads. Takes payment with
+  the ScanPay app                                           Tap to Pay in the ScanPay app, or QR / link / cash
+  Technician WITHOUT   sara@demo.local      Sara Khan       Her own jobs and leads. Takes payment with a
+  the ScanPay app                                           QR code, a pay link, cash or check
+
+CUSTOMERS DO NOT NEED A LOGIN
+-----------------------------
+Customers never sign in. They get a private link by WhatsApp, text or email:
+
+  Estimate link   .../approve/xxxxxxxx   They review it, tick optional add-ons, sign and approve.
+  Invoice link    .../pay/xxxxxxxx       They see the invoice and pay online.
+  Request form    http://localhost:3000/request   Anyone can ask for service. It becomes a lead.
+
+To see a customer page: open any estimate or invoice in the app and click "Customer view".
+
+DEMO DATA
+---------
+The first time the app starts it loads a demo company: 7 customers, 7 leads (most from
+WhatsApp), jobs for today, estimates, invoices, two months of payments and expenses.
+To start with an empty app instead: add the line  DEMO=0  to the .env file BEFORE the first
+start. The app then creates one owner login and prints its password in FIRST_LOGIN.txt.
+To wipe everything and start again: stop the app, delete the files data.db, data.db-wal and
+data.db-shm, then start it again.
+
+BEFORE REAL USE
+---------------
+1. Sign in as the owner, open Team, and change every password (Edit -> New password).
+2. Replace the demo people with your real team, or disable the demo logins.
+3. Never share the .env file. It holds your ScanPay token.
+
+MIKE AND TAP TO PAY
+-------------------
+Mike is set as "has the ScanPay app", but Tap to Pay only appears once the owner links him to
+a real ScanPay team member: Team -> Edit Mike -> "ScanPay team member". This needs ScanPay to
+be connected first (see HOW_TO_USE.txt, part 6).
