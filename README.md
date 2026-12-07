@@ -6,6 +6,24 @@ Run your whole business from one place: **leads, estimates, scheduling, jobs, in
 
 > If you pay every month for software like Jobber, Housecall Pro or ServiceTitan and you want to stop, this is for you.
 
+![Home screen: new leads, jobs today, unpaid invoices and money collected](screenshots/home.jpg)
+
+## See it
+
+| Schedule and dispatch | Leads board |
+|---|---|
+| ![Each technician's day, side by side](screenshots/schedule.jpg) | ![Leads from WhatsApp, phone and web, by stage](screenshots/leads.jpg) |
+
+| Customer profile | Invoice with one-click Collect |
+|---|---|
+| ![A customer's details, jobs, invoices and payments](screenshots/customer.jpg) | ![An invoice with Collect and Send buttons](screenshots/invoice.jpg) |
+
+| Team access control | On a phone |
+|---|---|
+| ![Choose a role, then tick what each person can open](screenshots/team-access.jpg) | <img src="screenshots/phone-schedule.jpg" alt="The schedule on a phone" width="49%"> <img src="screenshots/phone-invoices.jpg" alt="Invoices on a phone" width="49%"> |
+
+All screenshots show the demo company that comes with the app.
+
 ---
 
 ## Contents
