@@ -76,6 +76,7 @@ Open the folder and:
 
 - **On a Mac:** double-click **`start.command`**
   The first time, your Mac may refuse because the file was downloaded. Right-click the file, choose **Open**, then click **Open** again.
+  If it still will not open: open the **Terminal** app (press **Cmd + Space**, type `Terminal`, press Enter), type `sh` and a space, drag the `start.command` file into the Terminal window, and press **Enter**.
 - **On Windows:** double-click **`start.bat`**
 
 A black window opens and your browser opens the app by itself.
