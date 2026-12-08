@@ -7,11 +7,13 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
+const { AsyncLocalStorage } = require('node:async_hooks');
 
 // ---------- config ----------
 loadEnv(path.join(__dirname, '.env'));
 const PORT = Number(process.env.PORT || 3000);
-const BASE_URL = (process.env.BASE_URL || `http://localhost:${PORT}`).replace(/\/$/, '');
+const ENV_BASE = (process.env.BASE_URL || `http://localhost:${PORT}`).replace(/\/$/, '');
+let BASE_URL = ENV_BASE; // Settings > Payments can replace it (see public_url below)
 const SP_HOST = (process.env.SCANPAY_HOST || 'https://api.stg.scanpay.sg').replace(/\/$/, ''); // sandbox by default
 const SP_TOKEN = process.env.SCANPAY_TOKEN || '';
 const SP_WEBHOOK_SECRET = process.env.SCANPAY_WEBHOOK_SECRET || '';
@@ -90,6 +92,9 @@ for (const [t, c] of [
 
 // A second ScanPay customer record that is really the same person as an app customer (same phone or email).
 db.exec('CREATE TABLE IF NOT EXISTS addresses(id INTEGER PRIMARY KEY, customer_id INTEGER, label TEXT, address TEXT, city TEXT, state TEXT, zip TEXT, notes TEXT)');
+db.exec(`CREATE TABLE IF NOT EXISTS sp_teams(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, token TEXT, webhook_secret TEXT, active INTEGER DEFAULT 1, created TEXT DEFAULT CURRENT_TIMESTAMP);
+  CREATE TABLE IF NOT EXISTS sp_cust(team_id INTEGER, customer_id INTEGER, sp_id TEXT, synced INTEGER DEFAULT 1, PRIMARY KEY(team_id, customer_id))`);
+for (const [t, c] of [['users', 'sp_team INTEGER DEFAULT 0'], ['docs', 'sp_team INTEGER']]) { try { db.exec(`ALTER TABLE ${t} ADD COLUMN ${c}`); } catch {} }
 db.exec('CREATE TABLE IF NOT EXISTS sp_alias(sp_id TEXT PRIMARY KEY, customer_id INTEGER); CREATE UNIQUE INDEX IF NOT EXISTS jobs_sp ON jobs(sp_job_id)');
 
 const q = (sql, ...a) => db.prepare(sql).all(...a);
@@ -153,7 +158,8 @@ function recordPayment({ invoice_id, amount, method, status = 'succeeded', ext_r
   run('INSERT INTO payments(invoice_id,job_id,customer_id,amount,method,status,ext_ref,collected_by,card,tip,created) VALUES(?,?,?,?,?,?,?,?,?,?,COALESCE(?,CURRENT_TIMESTAMP))',
     inv.id, inv.job_id, inv.customer_id, money(amount), method, status, ext_ref, collected_by, card, money(tip), created);
   const paid = one("SELECT COALESCE(SUM(amount),0) s FROM payments WHERE invoice_id=? AND status='succeeded'", inv.id).s;
-  run('UPDATE docs SET paid=?, status=? WHERE id=?', money(paid), paid + 0.004 >= inv.total ? 'paid' : paid > 0 ? 'partial' : 'open', inv.id);
+  const took = one("SELECT COUNT(*) n FROM payments WHERE invoice_id=? AND status='succeeded' AND amount>0", inv.id).n;
+  run('UPDATE docs SET paid=?, status=? WHERE id=?', money(paid), paid + 0.004 >= inv.total ? 'paid' : paid > 0.004 ? 'partial' : took ? 'refunded' : 'open', inv.id);
   if (paid + 0.004 >= inv.total && inv.job_id) run("UPDATE jobs SET status='paid' WHERE id=? AND status IN ('completed','invoiced')", inv.job_id);
   act('doc', inv.id, collected_by ? { id: collected_by } : null, `${amount < 0 ? 'Refund' : 'Payment'} ${money(amount).toFixed(2)} (${method})`);
   return true;
@@ -171,6 +177,7 @@ const CFG_DEFAULTS = {
   tpl_on_my_way: 'Hi {name}, this is {tech} from {company}. I am on my way and should arrive in about 20 minutes.',
   tpl_review: 'Thank you for choosing {company}, {name}! If you were happy with the service, a quick review would mean a lot: {link}',
 };
+if (setting('public_url')) BASE_URL = setting('public_url');
 const cfg = () => Object.fromEntries(Object.keys(CFG_DEFAULTS).map(k => [k, setting('cfg_' + k) ?? CFG_DEFAULTS[k]]));
 
 // ---------- ScanPay Connect API (https://api-v1.scanpay.tech/connect/docs) ----------
@@ -178,9 +185,27 @@ const cfg = () => Object.fromEntries(Object.keys(CFG_DEFAULTS).map(k => [k, sett
 // A tech WITH the ScanPay app takes Tap to Pay there (deep link). A tech WITHOUT the app shows a QR code or sends the
 // checkout link, and the customer pays on their own phone (card, Apple/Google Pay, ACH, Klarna).
 // ScanPay reports back with the payment.complete webhook; "Check payment" asks ScanPay directly as a fallback.
+// ScanPay teams. The token in .env is the main team (id 0). Extra teams are optional: each has its own token, added in
+// Settings. Every call to ScanPay runs "inside" one team, and uses that team's token, default member, tax and customer ids.
+const teamCtx = new AsyncLocalStorage();
+const curTeam = () => teamCtx.getStore() || 0;
+const inTeam = (id, fn) => teamCtx.run(Number(id) || 0, fn);
+const spTeams = () => [...(SP_TOKEN ? [{ id: 0, name: setting('sp_main_team_name') || 'Main team', token: SP_TOKEN, webhook_secret: SP_WEBHOOK_SECRET, main: true }] : []),
+  ...(SP_TOKEN ? q("SELECT * FROM sp_teams WHERE active=1 AND token<>'' ORDER BY id") : [])];
+const teamRow = id => spTeams().find(t => t.id === (Number(id) || 0));
+const tkey = k => curTeam() ? `${k}:t${curTeam()}` : k;
+// Which team gets a new invoice: the one picked on the invoice, else the team of the job's technician, else the sender's team.
+function teamForInvoice(inv, user) {
+  if (inv.sp_team != null) return inv.sp_team;
+  const tech = inv.job_id ? one('SELECT u.sp_team t FROM jobs j JOIN users u ON u.id=j.tech_id WHERE j.id=?', inv.job_id) : null;
+  const t = (tech ? tech.t : user?.sp_team) || 0;
+  return teamRow(t) ? t : 0;
+}
 async function scanpay(method, endpoint, body, memberId) {
   if (!SP_TOKEN) throw httpErr(400, 'ScanPay is not connected yet. Add SCANPAY_TOKEN to .env');
-  const headers = { Authorization: 'Bearer ' + SP_TOKEN, Accept: 'application/json' };
+  const team = teamRow(curTeam());
+  if (!team) throw httpErr(400, 'This belongs to a ScanPay team that was removed. Add the team again in Settings.');
+  const headers = { Authorization: 'Bearer ' + team.token, Accept: 'application/json' };
   if (body) headers['Content-Type'] = 'application/json';
   if (memberId) headers.memberId = memberId;
   const res = await fetch(SP_HOST + endpoint, { method, headers, body: body ? JSON.stringify(body) : undefined });
@@ -200,33 +225,37 @@ async function spMembers() {
 }
 // The office member owns invoices made by office staff, by the customer pay page, and by techs who do not use the ScanPay app.
 async function defaultMember() {
-  if (SP_DEFAULT_MEMBER) return SP_DEFAULT_MEMBER;
-  if (setting('sp_default_member')) return setting('sp_default_member');
+  if (!curTeam() && SP_DEFAULT_MEMBER) return SP_DEFAULT_MEMBER;
+  if (setting(tkey('sp_default_member'))) return setting(tkey('sp_default_member'));
   const ms = await spMembers();
   const m = ms.find(x => /owner/i.test(x.role || '')) || ms.find(x => /admin/i.test(x.role || '')) || ms[0];
   if (!m) throw httpErr(400, 'No ScanPay team member found. Set SCANPAY_DEFAULT_MEMBER_ID in .env');
-  setting('sp_default_member', m.memberId); return m.memberId;
+  setting(tkey('sp_default_member'), m.memberId); return m.memberId;
 }
 const usesApp = u => !!(u && u.pay_mode === 'app' && u.sp_member_id);
-const memberFor = async user => usesApp(user) ? user.sp_member_id : defaultMember();
+const memberFor = async user => usesApp(user) && (user.sp_team || 0) === curTeam() ? user.sp_member_id : defaultMember();
 
+// A customer has one ScanPay id per team. The main team's id sits on the customer; other teams' ids sit in sp_cust.
+const custSp = c => curTeam() ? one('SELECT sp_id, synced sp_synced FROM sp_cust WHERE team_id=? AND customer_id=?', curTeam(), c.id) || {} : c;
+const setCustSp = (id, spId) => curTeam() ? run('INSERT OR REPLACE INTO sp_cust(team_id,customer_id,sp_id,synced) VALUES(?,?,?,1)', curTeam(), id, spId) : run('UPDATE customers SET sp_id=?, sp_synced=1 WHERE id=?', spId, id);
 async function syncCustomer(c) {
   const [first, ...rest] = String(c.name).trim().split(/\s+/);
   const body = { firstName: first, lastName: rest.join(' ') || '-', phoneNumber: c.phone || '', email: c.email || '', companyName: '', referenceId: 'C-' + c.id, note: c.notes || '' };
-  if (!c.sp_id) {
+  const cur = custSp(c); let spId = cur.sp_id;
+  if (!spId) {
     const r = await scanpay('POST', '/connect/v2/customers', body);
-    c.sp_id = r.data.id; run('UPDATE customers SET sp_id=? WHERE id=?', c.sp_id, c.id);
-    if (c.address) await scanpay('POST', `/connect/v2/customers/${c.sp_id}/address/SERVICE`, {
+    spId = r.data.id; setCustSp(c.id, spId);
+    if (c.address) await scanpay('POST', `/connect/v2/customers/${spId}/address/SERVICE`, {
       street: c.address, apartment: '', city: c.city || '', state: STATE, zipCode: c.zip || '', country: 'US',
       addressNote: '', addressName: 'Home', isBillingSameAsService: true });
-  } else if (!c.sp_synced) await scanpay('PUT', `/connect/v2/customers/${c.sp_id}`, body);
-  run('UPDATE customers SET sp_synced=1 WHERE id=?', c.id);
-  return c.sp_id;
+  } else if (!cur.sp_synced) await scanpay('PUT', `/connect/v2/customers/${spId}`, body);
+  if (curTeam()) run('UPDATE sp_cust SET synced=1 WHERE team_id=? AND customer_id=?', curTeam(), c.id); else run('UPDATE customers SET sp_synced=1 WHERE id=?', c.id);
+  return spId;
 }
 
 // Sales tax lives in the ScanPay catalog; reuse an existing one, or create it once.
 async function taxId() {
-  const key = 'sp_tax_' + TAX_RATE;
+  const key = tkey('sp_tax_' + TAX_RATE);
   if (setting(key)) return Number(setting(key));
   const pct = (TAX_RATE * 100).toFixed(2);
   const list = await scanpay('GET', '/connect/v1/catalog/tax').catch(() => ({}));
@@ -237,9 +266,10 @@ async function taxId() {
 }
 
 // Create or update the ScanPay copy of an invoice. Returns the fresh doc row.
-async function syncInvoice(inv, user) {
+const syncInvoice = (inv, user) => inTeam(inv.sp_invoice_id ? inv.sp_team : teamForInvoice(inv, user), () => syncInvoice1(inv, user));
+async function syncInvoice1(inv, user) {
   if (inv.kind !== 'invoice') throw httpErr(400, 'Only invoices can be paid');
-  if (inv.status === 'paid' || inv.status === 'void') throw httpErr(400, 'Invoice is ' + inv.status);
+  if (['paid', 'void', 'refunded'].includes(inv.status)) throw httpErr(400, 'Invoice is ' + inv.status);
   if (user && inv.collector_id !== user.id) run('UPDATE docs SET collector_id=? WHERE id=?', user.id, inv.id);
   if (inv.sp_invoice_id && !inv.sp_dirty) return one('SELECT * FROM docs WHERE id=?', inv.id);
   const c = one('SELECT * FROM customers WHERE id=?', inv.customer_id);
@@ -261,8 +291,8 @@ async function syncInvoice(inv, user) {
   const r = inv.sp_invoice_id
     ? await scanpay('PUT', `/connect/v2/invoices/${inv.sp_invoice_id}`, body, memberId)
     : await scanpay('POST', '/connect/v2/invoices', body, memberId);
-  run('UPDATE docs SET sp_invoice_id=?, sp_member_id=?, sp_checkout_url=?, sp_deeplink=?, sp_dirty=0 WHERE id=?',
-    r.data.id, memberId, r.data.checkoutUrl || r.data.paymentUrl, r.data.deepLinkOfScanpayApp, inv.id);
+  run('UPDATE docs SET sp_invoice_id=?, sp_team=?, sp_member_id=?, sp_checkout_url=?, sp_deeplink=?, sp_dirty=0 WHERE id=?',
+    r.data.id, curTeam(), memberId, r.data.checkoutUrl || r.data.paymentUrl, r.data.deepLinkOfScanpayApp, inv.id);
   // ScanPay's figure is what the customer is charged, so it becomes the amount due here too.
   const payable = Number(r.data.payableAmount);
   if (payable > 0 && Math.abs(payable - inv.total) > 0.004 && inv.paid === 0) {
@@ -279,7 +309,8 @@ const spMethod = m => ({ 'm-cash': 'cash', 'm-check': 'check', 'm-direct-transfe
 
 // Ask ScanPay what was paid on an invoice and record anything this app has not seen (a missed webhook, or a payment
 // taken inside the ScanPay app). Safe to call any time: each ScanPay payment id is only recorded once.
-async function reconcile(d, x) {
+const reconcile = (d, x) => inTeam(d.sp_team, () => reconcile1(d, x));
+async function reconcile1(d, x) {
   if (!d.sp_invoice_id || d.status === 'void') return 0;
   x = x || (await scanpay('GET', `/connect/v2/invoices/${d.sp_invoice_id}`)).data || {};
   let n = 0;
@@ -308,7 +339,7 @@ async function spAll(endpoint, key) {
   return out;
 }
 const sqlTime = v => { const d = new Date(v || Date.now()); return (isNaN(d) ? new Date() : d).toISOString().slice(0, 19).replace('T', ' '); };
-const localCustomer = spId => one('SELECT id FROM customers WHERE sp_id=?', spId)?.id || one('SELECT customer_id id FROM sp_alias WHERE sp_id=?', spId)?.id;
+const localCustomer = spId => one('SELECT id FROM customers WHERE sp_id=?', spId)?.id || one('SELECT customer_id id FROM sp_cust WHERE sp_id=?', spId)?.id || one('SELECT customer_id id FROM sp_alias WHERE sp_id=?', spId)?.id;
 
 // Find the the app customer for a ScanPay customer: by ScanPay id, then by phone or email, otherwise add them.
 function adoptCustomer(sc, res) {
@@ -317,14 +348,15 @@ function adoptCustomer(sc, res) {
   const phone = sc.phoneNumber || sc.phone || '', email = (sc.email || '').toLowerCase();
   const same = q('SELECT id, phone, email, sp_id FROM customers').find(c => samePhone(c.phone, phone) || (email && (c.email || '').toLowerCase() === email));
   if (same) {
-    if (same.sp_id) run('INSERT OR IGNORE INTO sp_alias(sp_id,customer_id) VALUES(?,?)', sc.id, same.id); // a duplicate of them in ScanPay
-    else run('UPDATE customers SET sp_id=?, sp_synced=1 WHERE id=?', sc.id, same.id);
+    if (custSp(same).sp_id) run('INSERT OR IGNORE INTO sp_alias(sp_id,customer_id) VALUES(?,?)', sc.id, same.id); // a duplicate of them in ScanPay
+    else setCustSp(same.id, sc.id);
     if (res) res.customers.linked++;
     return same.id;
   }
   const a = (Array.isArray(sc.serviceAddress) ? sc.serviceAddress[0] : sc.serviceAddress) || (typeof sc.billingAddress === 'object' && sc.billingAddress) || {};
   const id = Number(run("INSERT INTO customers(name,phone,email,address,city,zip,notes,sp_id,sp_synced,origin) VALUES(?,?,?,?,?,?,?,?,1,'scanpay')",
-    name, phone, sc.email || '', [a.street, a.apartment].filter(Boolean).join(', '), a.city || '', a.zipCode || '', sc.note || '', sc.id).lastInsertRowid);
+    name, phone, sc.email || '', [a.street, a.apartment].filter(Boolean).join(', '), a.city || '', a.zipCode || '', sc.note || '', curTeam() ? null : sc.id).lastInsertRowid);
+  if (curTeam()) setCustSp(id, sc.id);
   if (res) res.customers.added++;
   return id;
 }
@@ -358,9 +390,9 @@ async function doImportInvoice(spId, row, res) {
   const customer_id = await customerFromScanpay(x.customer, res), t = fromSpInvoice(x), created = sqlTime(row?.createdAt || x.createdAt);
   const who = x.memberId ? one('SELECT id FROM users WHERE sp_member_id=?', x.memberId)?.id || null : null;
   const id = Number(run(`INSERT INTO docs(kind,customer_id,status,items,subtotal,discount,tax,total,token,notes,due_date,created_by,collector_id,created,
-    sp_invoice_id,sp_member_id,sp_checkout_url,sp_deeplink,sp_dirty,origin,sp_number) VALUES('invoice',?,'open',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,'scanpay',?)`,
+    sp_invoice_id,sp_member_id,sp_checkout_url,sp_deeplink,sp_dirty,origin,sp_number,sp_team) VALUES('invoice',?,'open',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,'scanpay',?,?)`,
     customer_id, t.items, t.subtotal, t.discount, t.tax, t.total, crypto.randomBytes(16).toString('hex'), x.comment || x.notes || '', created.slice(0, 10), who, who, created,
-    spId, x.memberId || null, x.checkoutUrl || null, x.deepLinkOfScanpayApp || null, x.invoiceNumber || null).lastInsertRowid);
+    spId, x.memberId || null, x.checkoutUrl || null, x.deepLinkOfScanpayApp || null, x.invoiceNumber || null, curTeam()).lastInsertRowid);
   act('doc', id, null, `Created in ScanPay (${x.invoiceNumber || spId}) and brought in by the sync`);
   if (res) res.invoices.added++;
   const d = one('SELECT * FROM docs WHERE id=?', id), n = await reconcile(d, x);
@@ -404,7 +436,7 @@ async function doSync({ days = 0, by = 'automatic' } = {}) {
   const res = { at: new Date().toISOString(), by, days, customers: { added: 0, linked: 0 }, invoices: { added: 0, changed: 0 }, payments: 0, refunds: 0, jobs: { added: 0, updated: 0 }, warnings: [] };
   const warn = (what, e) => res.warnings.length < 40 && res.warnings.push(`${what}: ${e.message || e}`);
   const since = days ? dayStr(-days) : null;
-  try {
+  try { const teams = spTeams(); for (const team of teams) try { await inTeam(team.id, async () => {
     // 1. Customers. ScanPay cannot filter customers by date, so a short sync only brings the ones on new invoices and jobs.
     if (!since) for (const sc of await spAll('/connect/v2/customers', 'customers')) try { adoptCustomer(sc, res); } catch (e) { warn('Customer ' + sc.id, e); }
 
@@ -414,7 +446,7 @@ async function doSync({ days = 0, by = 'automatic' } = {}) {
     for (const r of rows) try {
       const d = one('SELECT * FROM docs WHERE sp_invoice_id=?', r.id);
       if (!d) { await importInvoice(r.id, r, res); continue; }
-      if (d.status === 'void' || d.status === 'paid') continue;
+      if (['void', 'paid', 'refunded'].includes(d.status)) continue;
       if (r.isPaid || Math.abs(Number(r.payableAmount) - d.total) > 0.004) {
         const x = (await scanpay('GET', `/connect/v2/invoices/${r.id}`)).data;
         if (adoptSpLines(d, x)) res.invoices.changed++;
@@ -422,7 +454,7 @@ async function doSync({ days = 0, by = 'automatic' } = {}) {
       }
     } catch (e) { warn('Invoice ' + (r.invoiceNumber || r.id), e); }
     // Older unpaid invoices that the date range above did not cover: ask ScanPay about each one.
-    for (const d of q("SELECT * FROM docs WHERE kind='invoice' AND status IN ('open','partial') AND sp_invoice_id IS NOT NULL ORDER BY id DESC LIMIT 300")) {
+    for (const d of q("SELECT * FROM docs WHERE kind='invoice' AND status IN ('open','partial') AND sp_invoice_id IS NOT NULL AND COALESCE(sp_team,0)=? ORDER BY id DESC LIMIT 300", curTeam())) {
       if (seen.has(d.sp_invoice_id)) continue;
       if (!since) { res.warnings.push(`Invoice #${d.id} is no longer in ScanPay (deleted there?). It is still open here.`); continue; }
       try { res.payments += await reconcile(d); } catch (e) { warn('Invoice #' + d.id, e); }
@@ -441,6 +473,7 @@ async function doSync({ days = 0, by = 'automatic' } = {}) {
       if (!j) { if (!since || String(r.createdAt).slice(0, 10) >= since || String(r.updatedAt).slice(0, 10) >= since) await importJob(r, res); }
       else if (j.status !== st && !['invoiced', 'paid'].includes(j.status)) { run('UPDATE jobs SET status=? WHERE id=?', st, j.id); act('job', j.id, null, `Status changed in ScanPay: ${st}`); res.jobs.updated++; }
     } catch (e) { warn('Job ' + (r.jobNumber || r.id), e); }
+    }); } catch (e) { if (teams.length === 1) throw e; warn('ScanPay team "' + team.name + '"', e); }
     res.ok = true;
   } catch (e) { res.ok = false; res.error = e.message; }
   res.took = Math.round((Date.now() - new Date(res.at)) / 100) / 10;
@@ -448,12 +481,16 @@ async function doSync({ days = 0, by = 'automatic' } = {}) {
   return res;
 }
 
+// Returns the id of the team whose webhook secret signed this message, or null. Unsigned webhooks are refused.
 function verifyScanpaySig(raw, header) {
-  if (!SP_WEBHOOK_SECRET) return false; // refuse unsigned webhooks: set a secret in ScanPay → Integrations
-  const hex = crypto.createHmac('sha256', SP_WEBHOOK_SECRET).update(raw).digest('hex');
-  const expected = Buffer.from(Buffer.from(hex, 'utf8').toString('base64'));
   const got = Buffer.from(String(header || ''));
-  return expected.length === got.length && crypto.timingSafeEqual(expected, got);
+  for (const t of spTeams()) {
+    if (!t.webhook_secret) continue;
+    const hex = crypto.createHmac('sha256', t.webhook_secret).update(raw).digest('hex');
+    const expected = Buffer.from(Buffer.from(hex, 'utf8').toString('base64'));
+    if (expected.length === got.length && crypto.timingSafeEqual(expected, got)) return t.id;
+  }
+  return null;
 }
 
 // ---------- leads ----------
@@ -570,19 +607,25 @@ route('POST', '/api/login', async ({ req, body, res }) => {
   return { ok: true };
 }, { public: true });
 route('POST', '/api/logout', ({ sid, res }) => { run('DELETE FROM sessions WHERE token=?', sid); res.setHeader('Set-Cookie', 'sid=; Path=/; Max-Age=0'); return { ok: true }; });
-route('GET', '/api/me', ({ user }) => ({ ...strip(user), perms: permsOf(user), access: ACCESS, roleDefaults: CAN, scanpay: !!SP_TOKEN, tax: TAX_RATE, cfg: cfg(), categories: CATEGORIES, sources: LEAD_SOURCES,
-  wa: { intake: !!(WA_VERIFY && WA_SECRET), send: !!(WA_TOKEN && WA_PHONE_ID) }, webhook: !!SP_WEBHOOK_SECRET, base: BASE_URL,
+route('GET', '/api/me', ({ user }) => ({ ...strip(user), perms: permsOf(user), access: ACCESS, roleDefaults: CAN, scanpay: !!SP_TOKEN, teams: spTeams().map(t => ({ id: t.id, name: t.name })), tax: TAX_RATE, cfg: cfg(), categories: CATEGORIES, sources: LEAD_SOURCES,
+  wa: { intake: !!(WA_VERIFY && WA_SECRET), send: !!(WA_TOKEN && WA_PHONE_ID) }, webhook: !!SP_WEBHOOK_SECRET, base: BASE_URL, public_url: setting('public_url') || '',
   newLeads: can(user, 'leads') ? one("SELECT COUNT(*) n FROM leads WHERE status='new'").n : one("SELECT COUNT(*) n FROM leads WHERE status IN ('new','contacted') AND assigned_to=?", user.id).n }));
 route('PUT', '/api/settings', ({ user, body }) => {
   if (!can(user, 'settings')) throw httpErr(403, 'You do not have access to settings');
   for (const k of Object.keys(CFG_DEFAULTS)) if (body[k] !== undefined) setting('cfg_' + k, String(body[k]).slice(0, 2000));
+  if (body.public_url !== undefined) { // the address customers use to reach this app, for example https://service.mybusiness.com
+    let v = String(body.public_url).trim().replace(/\/+$/, '');
+    if (v && !/^https?:\/\//i.test(v)) v = 'https://' + v;
+    if (v) { let u; try { u = new URL(v); } catch { throw httpErr(400, 'That web address does not look right. Example: https://service.mybusiness.com'); } v = u.origin; }
+    setting('public_url', v); BASE_URL = v || ENV_BASE;
+  }
   return { ok: true };
 });
 
 // team
 const cleanPerms = (role, perms) => role === 'owner' || !Array.isArray(perms) ? null : JSON.stringify([...new Set(perms.filter(p => typeof p === 'string' && p !== '*'))].slice(0, 40));
 const owners = () => one("SELECT COUNT(*) n FROM users WHERE role='owner' AND active=1").n;
-route('GET', '/api/users', ({ user }) => q('SELECT id,name,email,phone,role,active,color,sp_member_id,pay_mode,perms,title FROM users ORDER BY active DESC, role, name')
+route('GET', '/api/users', ({ user }) => q('SELECT id,name,email,phone,role,active,color,sp_member_id,sp_team,pay_mode,perms,title FROM users ORDER BY active DESC, role, name')
   .map(u => ({ ...u, perms: can(user, 'team') ? permsOf(u) : undefined, custom: !!u.perms })));
 route('POST', '/api/users', ({ user, body }) => {
   if (!can(user, 'team')) throw httpErr(403, 'You do not have access to manage the team');
@@ -608,6 +651,7 @@ route('PUT', '/api/users/:id', ({ user, body, p }) => {
   run('UPDATE users SET name=?,email=?,phone=?,role=?,active=?,color=?,title=? WHERE id=?', body.name ?? u.name, (body.email ?? u.email).toLowerCase(), body.phone ?? u.phone, role, active ? 1 : 0, body.color ?? u.color, body.title ?? u.title ?? '', u.id);
   if (body.password) { if (body.password.length < 8) throw httpErr(400, 'Password must be 8+ characters'); run('UPDATE users SET pw=? WHERE id=?', hash(body.password), u.id); }
   if (boss && body.sp_member_id !== undefined) run('UPDATE users SET sp_member_id=? WHERE id=?', body.sp_member_id || null, u.id);
+  if (boss && body.sp_team !== undefined) run('UPDATE users SET sp_team=? WHERE id=?', teamRow(body.sp_team) ? Number(body.sp_team) || 0 : 0, u.id);
   if (boss && body.pay_mode) run('UPDATE users SET pay_mode=? WHERE id=?', body.pay_mode === 'app' ? 'app' : 'link', u.id);
   if (boss && !self && body.perms !== undefined) run('UPDATE users SET perms=? WHERE id=?', cleanPerms(role, body.perms), u.id); // null = follow the role
   if (!active) run('DELETE FROM sessions WHERE user_id=?', u.id);
@@ -625,7 +669,60 @@ route('POST', '/api/scanpay/sync', async ({ user, body }) => {
   if (!r.ok) throw httpErr(400, 'Sync stopped: ' + r.error);
   return r;
 });
-route('GET', '/api/scanpay/members', async ({ user }) => { if (!can(user, 'team')) throw httpErr(403, 'Not allowed'); return spMembers(); });
+route('GET', '/api/scanpay/members', async ({ user, url }) => { if (!can(user, 'team')) throw httpErr(403, 'Not allowed'); return inTeam(url.searchParams.get('team'), spMembers); });
+
+// Extra ScanPay teams (optional). Tokens are never sent back to the browser, only their last 4 characters.
+const needSettings = user => { if (!can(user, 'settings')) throw httpErr(403, 'You do not have access to settings'); };
+const teamOut = t => ({ id: t.id, name: t.name, main: !!t.main, token_end: String(t.token || '').slice(-4), webhook: !!t.webhook_secret,
+  people: one('SELECT COUNT(*) n FROM users WHERE COALESCE(sp_team,0)=? AND active=1', t.id).n, invoices: one("SELECT COUNT(*) n FROM docs WHERE kind='invoice' AND sp_invoice_id IS NOT NULL AND COALESCE(sp_team,0)=?", t.id).n });
+async function checkToken(token) { // ask ScanPay who this token belongs to before saving it
+  const r = await fetch(SP_HOST + '/connect/v1/teams/members', { headers: { Authorization: 'Bearer ' + token, Accept: 'application/json' } }).catch(() => null);
+  if (!r || !r.ok) throw httpErr(400, 'ScanPay did not accept this token. Check that it was copied in full and belongs to the right team.');
+  return ((await r.json().catch(() => ({}))).data?.members || []).length;
+}
+function teamFields(body, id) {
+  const name = String(body.name || '').trim().slice(0, 60), token = String(body.token || '').trim(), secret = String(body.webhook_secret || '').trim();
+  if (!name) throw httpErr(400, 'Give the team a name');
+  if (spTeams().some(t => t.id !== id && t.name.toLowerCase() === name.toLowerCase())) throw httpErr(400, 'Another team already has this name');
+  if (token && spTeams().some(t => t.id !== id && t.token === token)) throw httpErr(400, 'This token is already used by another team here');
+  if (secret && spTeams().some(t => t.id !== id && t.webhook_secret === secret)) throw httpErr(400, 'Each team needs its own webhook secret. This one is already used.');
+  return { name, token, secret };
+}
+route('GET', '/api/scanpay/teams', ({ user }) => { needSettings(user); return spTeams().map(teamOut); });
+route('POST', '/api/scanpay/teams', async ({ user, body }) => {
+  needSettings(user);
+  if (!SP_TOKEN) throw httpErr(400, 'Connect the main ScanPay account first (SCANPAY_TOKEN in .env)');
+  const f = teamFields(body, -1); if (!f.token) throw httpErr(400, 'Paste the API token of this team');
+  const members = await checkToken(f.token);
+  const id = Number(run('INSERT INTO sp_teams(name,token,webhook_secret) VALUES(?,?,?)', f.name, f.token, f.secret || null).lastInsertRowid);
+  return { id, members };
+});
+route('PUT', '/api/scanpay/teams/:id', async ({ user, body, p }) => {
+  needSettings(user);
+  const id = Number(p.id), t = teamRow(id); if (!t) throw httpErr(404, 'Team not found');
+  const f = teamFields(body, id);
+  if (!id) { setting('sp_main_team_name', f.name); return { ok: true }; } // the main team's token lives in .env
+  if (f.token) await checkToken(f.token);
+  run('UPDATE sp_teams SET name=?, token=?, webhook_secret=? WHERE id=?', f.name, f.token || t.token, body.webhook_secret === undefined ? t.webhook_secret : f.secret || null, id);
+  return { ok: true };
+});
+// Removing a team forgets its token and moves its people to the main team. Its old invoices stay, but can no longer be checked or refunded from here.
+route('DELETE', '/api/scanpay/teams/:id', ({ user, p }) => {
+  needSettings(user);
+  const id = Number(p.id); if (!id || !teamRow(id)) throw httpErr(400, 'The main team cannot be removed');
+  run("UPDATE sp_teams SET active=0, token='', webhook_secret=NULL WHERE id=?", id); run('UPDATE users SET sp_team=0, sp_member_id=NULL WHERE sp_team=?', id);
+  run('UPDATE docs SET sp_team=NULL WHERE sp_team=? AND sp_invoice_id IS NULL', id);
+  return { ok: true };
+});
+// Office staff can pick the team for an invoice until it has been sent to ScanPay.
+route('PUT', '/api/docs/:id/team', ({ user, body, p }) => {
+  if (!can(user, 'docs') || !can(user, 'payments')) throw httpErr(403, 'Not allowed');
+  const d = one("SELECT * FROM docs WHERE id=? AND kind='invoice'", p.id); if (!d) throw httpErr(404, 'Invoice not found');
+  if (d.sp_invoice_id) throw httpErr(400, 'This invoice is already in ScanPay, so its team can no longer be changed');
+  const t = teamRow(body.team); if (!t) throw httpErr(400, 'Team not found');
+  run('UPDATE docs SET sp_team=? WHERE id=?', t.id, d.id); act('doc', d.id, user, 'ScanPay team set to ' + t.name);
+  return { ok: true };
+});
 
 // dashboard
 route('GET', '/api/dashboard', ({ user }) => {
@@ -744,7 +841,7 @@ route('POST', '/api/customers', ({ user, body }) => {
 route('PUT', '/api/customers/:id', ({ user, body, p }) => {
   if (!can(user, 'customers')) throw httpErr(403, 'Not allowed');
   if (!body.name) throw httpErr(400, 'Name is required');
-  run('UPDATE customers SET name=?,phone=?,email=?,address=?,city=?,zip=?,notes=?,company=?,type=?,tags=?,state=?,phone2=?,billing_address=?,source=?,sp_synced=0 WHERE id=?', ...custFields(body), p.id); return { ok: true };
+  run('UPDATE customers SET name=?,phone=?,email=?,address=?,city=?,zip=?,notes=?,company=?,type=?,tags=?,state=?,phone2=?,billing_address=?,source=?,sp_synced=0 WHERE id=?', ...custFields(body), p.id); run('UPDATE sp_cust SET synced=0 WHERE customer_id=?', p.id); return { ok: true };
 });
 route('POST', '/api/customers/:id/archive', ({ user, body, p }) => {
   if (!can(user, 'customers')) throw httpErr(403, 'Not allowed');
@@ -755,7 +852,7 @@ route('DELETE', '/api/customers/:id', ({ user, p }) => {
   if (!can(user, 'customers')) throw httpErr(403, 'Not allowed');
   const used = one('SELECT (SELECT COUNT(*) FROM jobs WHERE customer_id=?1) + (SELECT COUNT(*) FROM docs WHERE customer_id=?1) + (SELECT COUNT(*) FROM payments WHERE customer_id=?1) n', p.id).n;
   if (used) { run('UPDATE customers SET archived=1 WHERE id=?', p.id); return { ok: true, archived: true }; }
-  run('DELETE FROM addresses WHERE customer_id=?', p.id); run('UPDATE leads SET customer_id=NULL WHERE customer_id=?', p.id); run('DELETE FROM customers WHERE id=?', p.id);
+  run('DELETE FROM addresses WHERE customer_id=?', p.id); run('UPDATE leads SET customer_id=NULL WHERE customer_id=?', p.id); run('DELETE FROM sp_cust WHERE customer_id=?', p.id); run('DELETE FROM customers WHERE id=?', p.id);
   return { ok: true, deleted: true };
 });
 const addrFields = b => [String(b.label || 'Property').slice(0, 40), b.address || '', b.city || '', b.state || '', b.zip || '', b.notes || ''];
@@ -894,6 +991,7 @@ route('GET', '/api/docs/:id', ({ user, p }) => {
   d.customer = one('SELECT id,name,phone,email,address,city,zip FROM customers WHERE id=?', d.customer_id);
   d.job = d.job_id ? one('SELECT id,title,status,date FROM jobs WHERE id=?', d.job_id) : null;
   d.payments = q('SELECT p.*, u.name collector FROM payments p LEFT JOIN users u ON u.id=p.collected_by WHERE invoice_id=? ORDER BY id', d.id);
+  if (d.kind === 'invoice') d.team_guess = d.sp_invoice_id ? d.sp_team || 0 : teamForInvoice(d, user);
   d.activity = acts('doc', d.id);
   return d;
 });
@@ -901,7 +999,7 @@ route('PUT', '/api/docs/:id', async ({ user, body, p }) => {
   const d = docFor(user, p.id);
   if (body.items) {
     if (d.origin === 'scanpay') throw httpErr(400, 'This invoice was made in ScanPay. Change it in the ScanPay app, then run Sync from ScanPay.');
-    if (d.paid !== 0 || ['paid', 'void', 'converted', 'approved'].includes(d.status)) throw httpErr(400, `This ${d.kind} is ${d.status} and can no longer be edited`);
+    if (d.paid !== 0 || ['paid', 'void', 'refunded', 'converted', 'approved'].includes(d.status)) throw httpErr(400, `This ${d.kind} is ${d.status} and can no longer be edited`);
     const t = totals(d.kind === 'invoice' ? body.items.filter(i => !i.optional) : body.items, body.discount ?? d.discount);
     if (!t.items.length) throw httpErr(400, 'Add at least one line item');
     run('UPDATE docs SET items=?,subtotal=?,discount=?,tax=?,total=?,notes=?,valid_until=?,due_date=?,sp_dirty=1 WHERE id=?', JSON.stringify(t.items), t.subtotal, t.discount, t.tax, t.total,
@@ -914,7 +1012,7 @@ route('PUT', '/api/docs/:id', async ({ user, body, p }) => {
     if (d.kind === 'invoice' && d.sp_invoice_id && SP_TOKEN) {
       const paidNow = () => httpErr(400, 'This invoice has just been paid in ScanPay, so it cannot be cancelled. The payment is now recorded here. Refund it from Payments if needed.');
       if (await reconcile(d).catch(() => 0)) throw paidNow();
-      try { await scanpay('DELETE', `/connect/v2/invoices/${d.sp_invoice_id}`, null, d.sp_member_id || await defaultMember()); note = 'Voided, and deleted in ScanPay'; }
+      try { await inTeam(d.sp_team, async () => scanpay('DELETE', `/connect/v2/invoices/${d.sp_invoice_id}`, null, d.sp_member_id || await defaultMember())); note = 'Voided, and deleted in ScanPay'; }
       catch (e) {
         if (e.sp === 409) throw httpErr(409, 'A customer is paying this invoice in ScanPay right now. Wait a minute, press Check payment, then try again.');
         if (e.sp === 422) { await reconcile(d).catch(() => 0); throw paidNow(); }
@@ -961,9 +1059,9 @@ route('POST', '/api/docs/:id/manual-payment', async ({ user, body, p }) => { // 
   // If ScanPay already has this invoice, close it there too so the customer can't pay twice.
   // ScanPay's mark-paid is all-or-nothing, so only send it when the full balance is collected.
   if (d.sp_invoice_id && amount + 0.004 >= d.total - d.paid) {
-    await scanpay('POST', `/connect/v2/invoices/${d.sp_invoice_id}/mark-paid`, { paymentMethod: SP[body.method], sendReceipt: !!body.sendReceipt }, d.sp_member_id);
+    await inTeam(d.sp_team, () => scanpay('POST', `/connect/v2/invoices/${d.sp_invoice_id}/mark-paid`, { paymentMethod: SP[body.method], sendReceipt: !!body.sendReceipt }, d.sp_member_id));
     // Keep ScanPay's id for this payment, so "Check payment" never records it a second time.
-    const x = (await scanpay('GET', `/connect/v2/invoices/${d.sp_invoice_id}`).catch(() => ({}))).data || {};
+    const x = (await inTeam(d.sp_team, () => scanpay('GET', `/connect/v2/invoices/${d.sp_invoice_id}`)).catch(() => ({}))).data || {};
     ext = (x.paymentDetails?.payments || []).find(sp => sp.status === 'SUCCESS' && !one('SELECT 1 FROM payments WHERE ext_ref=?', sp.id))?.id || null;
   }
   recordPayment({ invoice_id: d.id, amount, method: body.method, collected_by: user.id, ext_ref: ext });
@@ -1014,15 +1112,16 @@ async function settleRefund(orig, warn = () => {}) {
   }
   if (n || refundedOf(orig) > 0) return n;
   // Refunded in the ScanPay app. Only a full refund has a known amount.
-  const d = one('SELECT sp_invoice_id FROM docs WHERE id=?', orig.invoice_id);
-  const inv = d?.sp_invoice_id ? (await scanpay('GET', '/connect/v1/invoices/' + d.sp_invoice_id).catch(() => null))?.data : null;
+  const d = one('SELECT sp_invoice_id, sp_team FROM docs WHERE id=?', orig.invoice_id);
+  const inv = d?.sp_invoice_id ? (await inTeam(d.sp_team, () => scanpay('GET', '/connect/v1/invoices/' + d.sp_invoice_id)).catch(() => null))?.data : null;
   if (inv && inv.status === 'REFUNDED') return applyRefund(orig, orig.amount, 'sync', null) ? 1 : 0;
   warn('Invoice #' + orig.invoice_id, new Error(`was partly refunded in the ScanPay app. ScanPay does not report the amount, so open Payments, press Refund on that payment and choose "Already refunded" to enter it.`));
   return 0;
 }
+const payTeam = pay => one('SELECT sp_team t FROM docs WHERE id=?', pay.invoice_id)?.t || 0;
 async function checkRefund(payId) {
   const orig = one('SELECT * FROM payments WHERE id=?', payId); if (!orig || !SP_TOKEN) return;
-  const list = await spAll('/connect/v1/payments?status=REFUNDED', 'payments').catch(() => []);
+  const list = await inTeam(payTeam(orig), () => spAll('/connect/v1/payments?status=REFUNDED', 'payments')).catch(() => []);
   if (list.some(p => p.id === orig.ext_ref)) await settleRefund(orig).catch(() => {});
 }
 route('POST', '/api/payments/:id/refund', async ({ user, body, p }) => {
@@ -1032,7 +1131,7 @@ route('POST', '/api/payments/:id/refund', async ({ user, body, p }) => {
   const refunded = refundedOf(pay);
   const amount = money(body.amount || pay.amount - refunded);
   if (amount <= 0 || amount > pay.amount - refunded + 0.004) throw httpErr(400, `Only ${money(pay.amount - refunded).toFixed(2)} is left to refund on this payment`);
-  const r = await scanpay('POST', '/connect/v1/refunds/initiate', { originalPaymentId: pay.ext_ref, amount: amount.toFixed(2), reason: String(body.reason || 'Refund') });
+  const r = await inTeam(payTeam(pay), () => scanpay('POST', '/connect/v1/refunds/initiate', { originalPaymentId: pay.ext_ref, amount: amount.toFixed(2), reason: String(body.reason || 'Refund') }));
   setting('refund:' + r.data.id, JSON.stringify({ payment_id: pay.id, by: user.id, amount }));
   act('doc', pay.invoice_id, user, `Refund of ${amount.toFixed(2)} sent to ScanPay (${String(body.reason || 'Refund').slice(0, 80)})`);
   for (const ms of [5000, 20000, 60000]) setTimeout(() => checkRefund(pay.id).catch(() => {}), ms).unref(); // in case the webhook cannot reach this app
@@ -1136,7 +1235,8 @@ route('POST', '/api/public/:token/pay', async ({ p }) => {
 // ScanPay: the source of truth for card / ACH / Tap to Pay payments.
 // Set up in ScanPay → Integrations: URL = BASE_URL/webhooks/scanpay, with a secret (= SCANPAY_WEBHOOK_SECRET).
 route('POST', '/webhooks/scanpay', ({ raw, req }) => {
-  if (!verifyScanpaySig(raw, req.headers['x-scanpay-signature'])) throw httpErr(401, 'Bad signature');
+  const hookTeam = verifyScanpaySig(raw, req.headers['x-scanpay-signature']);
+  if (hookTeam === null) throw httpErr(401, 'Bad signature');
   const ev = JSON.parse(raw), e = ev.eventData || {};
   if (one('SELECT 1 FROM sp_events WHERE event_id=?', String(ev.eventId))) return { received: true, duplicate: true }; // ScanPay retries
   run('INSERT INTO sp_events(event_id,name,body) VALUES(?,?,?)', String(ev.eventId), ev.eventName, raw);
@@ -1145,7 +1245,7 @@ route('POST', '/webhooks/scanpay', ({ raw, req }) => {
     const d = one('SELECT * FROM docs WHERE sp_invoice_id=?', e.invoiceId);
     const pd = e.paymentDetails || {};
     // An invoice this app has never seen (made in ScanPay): bring it in, with its payment, in the background.
-    if (!d) { if (SP_TOKEN && e.invoiceId) importInvoice(e.invoiceId).catch(err => console.warn('Could not import', e.invoiceId, err.message)); }
+    if (!d) { if (SP_TOKEN && e.invoiceId) inTeam(hookTeam, () => importInvoice(e.invoiceId)).catch(err => console.warn('Could not import', e.invoiceId, err.message)); }
     else if (pd.status === 'SUCCESS' || !pd.status) {
       const tech = e.memberId ? one('SELECT id FROM users WHERE sp_member_id=?', e.memberId) : null;
       const tip = Number(pd.tip || 0);

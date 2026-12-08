@@ -239,6 +239,32 @@ REFUNDS AND DISPUTES
   app. Use the signed job, the photos and the invoice from here as your proof. This notice needs the ScanPay
   webhook (part 7), so it only works once the app is online.
 
+MORE THAN ONE SCANPAY TEAM (OPTIONAL)
+-------------------------------------
+Skip this if your business has one team in ScanPay. Nothing changes until you add a second team.
+- Each ScanPay team has its own API token. The token in the .env file is your main team.
+- Add another: Settings > Payments > ScanPay teams > Add another team. Give it a name and paste that team's token.
+  The app asks ScanPay to confirm the token before saving it. Tokens are kept in the database file on this computer.
+- Put people in a team: Team > Edit > ScanPay team, then pick who they are in that team.
+- Which team gets an invoice:
+    1. the team picked on the invoice page (office staff can change it until the invoice is sent), otherwise
+    2. the team of the technician on the job, otherwise
+    3. the team of the person sending it, otherwise the main team.
+- Once an invoice is in ScanPay its team is fixed. Payments, refunds and the sync for it all use that team's token.
+- The sync reads every team in turn. For instant payment updates give each team its own webhook secret and the
+  same webhook address.
+- Removing a team forgets its token and moves its people to the main team. Its old invoices stay, but can no
+  longer be checked or refunded from here.
+
+CUSTOMER LINKS AND YOUR WEB ADDRESS
+-----------------------------------
+- Pay links for invoices work for customers anywhere, even while the app runs only on this computer, because
+  they open ScanPay's own payment page.
+- Estimate links, the request form and instant payment updates need the app to be on the internet.
+- When it is online, type its address in Settings > Payments > Customer links (for example
+  https://service.mybusiness.com) and press Save. Typing an address does not put the app online by itself.
+- A 100% refunded invoice shows as Refunded. A part refund stays Partial.
+
 NOT INCLUDED YET
 ----------------
 - Automatic text or email reminders (reminders are one click from Home, but a person sends them).
