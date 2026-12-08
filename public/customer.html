@@ -75,7 +75,7 @@ async function load() {
       isEst ? (pending ? `<p style="margin-top:0">To approve, sign below and type your name.</p><canvas class="sig" id="sg"></canvas><input id="sig" placeholder="Full name" autocomplete="name">
           <button id="ab" onclick="approve()">Approve estimate</button><button class="ghost" onclick="decline()">No thanks, decline</button><p class="err" id="e"></p>`
         : `<div class="ok">${D.status === 'approved' || D.status === 'converted' ? `Approved${D.signature ? ' by ' + h(D.signature) : ''}. Thank you! We will be in touch to schedule the work.` : 'This estimate is ' + h(D.status) + '.'}</div>`)
-      : D.status === 'paid' ? '<div class="ok">Paid in full. Thank you!</div>' : D.status === 'void' ? '<div class="ok">This invoice was cancelled.</div>'
+      : D.status === 'paid' ? '<div class="ok">Paid in full. Thank you!</div>' : D.status === 'refunded' ? '<div class="ok">This invoice was refunded in full.</div>' : D.status === 'void' ? '<div class="ok">This invoice was cancelled.</div>'
       : justPaid ? '<div class="ok">Payment received. Thank you! (Bank payments can take 3 to 5 days to clear.)</div>'
       : D.online ? `<button onclick="pay()">Pay ${$$(due)}</button><p class="mute">Card, Apple Pay, Google Pay, bank transfer (ACH) or Klarna. Secure checkout by ScanPay.</p><p class="err" id="e"></p>`
       : '<p class="mute">Online payment is not set up yet. Please contact our office.</p>'}

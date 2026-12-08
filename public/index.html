@@ -113,7 +113,7 @@ tr.click{cursor:pointer;transition:background .12s}tr.click:hover{background:#f8
 .pill{display:inline-flex;align-items:center;gap:5px;padding:2px 9px;border-radius:99px;font-size:12px;font-weight:600;background:#eef0f5;color:#454a61;white-space:nowrap;line-height:1.5}
 .pill[class*=" s-"]::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor;opacity:.75}
 .s-scheduled,.s-contacted{background:#e8f0ff;color:#1d4ed8}.s-en_route{background:#fff1dc;color:#b45309}.s-in_progress{background:#ffeadb;color:#c2410c}.s-new{background:#fee4e2;color:#b42318}
-.s-completed,.s-approved{background:#e3fbec;color:#067647}.s-invoiced,.s-open,.s-sent,.s-quoted{background:#efedff;color:#5b21b6}.s-paid,.s-converted,.s-won{background:#d3f8e0;color:#05603a}
+.s-completed,.s-approved{background:#e3fbec;color:#067647}.s-invoiced,.s-open,.s-sent,.s-quoted{background:#efedff;color:#5b21b6}.s-refunded{background:#fee4e2;color:#b42318}.s-paid,.s-converted,.s-won{background:#d3f8e0;color:#05603a}
 .s-cancelled,.s-void,.s-lost,.s-draft,.s-declined{background:#eff1f5;color:#6b7189}.s-partial{background:#fff1dc;color:#b45309}
 code{background:#f1f0ff;color:#4338ca;padding:2px 7px;border-radius:6px;font-size:12.5px;word-break:break-all}
 
@@ -561,7 +561,7 @@ VIEWS.job = async id => {
   const docs = j.docs.map(d => `<div class="card"><div class="row"><h3 class="grow"><a href="#doc/${d.id}">${d.kind === 'estimate' ? 'Estimate' : 'Invoice'} #${d.id}</a> ${pill(d.status)}</h3><b>${$$(d.total)}</b></div>
     <div class="mute">${d.items.filter(i => !i.optional).map(i => h(i.desc)).join(', ')}</div>
     <div class="row" style="margin-top:8px"><a class="btn ghost sm" href="#doc/${d.id}">Open</a>
-    ${d.kind === 'invoice' && !['paid', 'void'].includes(d.status) ? `<button onclick="collect(${d.id})">Collect ${$$(d.total - d.paid)}</button>` : ''}
+    ${d.kind === 'invoice' && !['paid', 'void', 'refunded'].includes(d.status) ? `<button onclick="collect(${d.id})">Collect ${$$(d.total - d.paid)}</button>` : ''}
     ${d.kind === 'estimate' && ['approved', 'sent', 'draft'].includes(d.status) ? `<button class="ghost sm" onclick="convert(${d.id})">Make invoice</button>` : ''}</div></div>`).join('');
   $('#main').innerHTML = `<a href="#jobs">‹ Jobs</a><div class="card" style="margin-top:8px"><div class="row"><h2 class="grow">#${j.id} ${h(j.title)}</h2>${pill(j.status)}</div>
     <a class="who click" href="#customers/${j.customer_id}" style="margin:6px 0 8px">${av(j.customer)}<div><b>${h(j.customer)}</b><div class="mute">${h(j.customer_phone || 'No phone on file')}</div></div></a>
@@ -665,6 +665,7 @@ VIEWS.doc = async id => {
     <div class="card" style="margin-top:8px"><div class="row"><h2 class="grow">${est ? 'Estimate' : 'Invoice'} #${d.id}${spTag(d.origin)}</h2>${pill(d.status)}</div>${d.origin === 'scanpay' ? `<p class="mute">Made in the ScanPay app${d.sp_number ? ' as ' + h(d.sp_number) : ''}. To change it, edit it in ScanPay and run Sync.</p>` : ''}
     <a class="who click" href="#customers/${d.customer.id}" style="margin:6px 0 8px">${av(d.customer.name)}<div><b>${h(d.customer.name)}</b><div class="mute">${h([d.customer.phone, d.customer.address, d.customer.city].filter(Boolean).join(' · '))}</div></div></a>
     <div class="mute">Created ${ft(d.created)}${est && d.valid_until ? ' · valid until ' + fd(d.valid_until) : ''}${!est && d.due_date ? ' · due ' + fd(d.due_date) : ''}${d.sent_at ? ' · sent ' + ft(d.sent_at) : ' · not sent yet'}${d.job ? ` · <a href="#job/${d.job.id}">Job #${d.job.id}</a>` : ''}</div>
+    ${!est && (ME.teams || []).length > 1 && d.status !== 'void' ? `<div class="row noprint" style="margin-top:8px;align-items:center"><span class="mute">ScanPay team:</span>${!d.sp_invoice_id && isOffice() && d.paid === 0 ? `<select id="dteam" style="width:auto">${ME.teams.map(t => `<option value="${t.id}" ${t.id === d.team_guess ? 'selected' : ''}>${h(t.name)}</option>`).join('')}</select>` : `<b>${h(ME.teams.find(t => t.id === d.team_guess)?.name || 'Removed team')}</b>`}</div>` : ''}
     <table style="margin-top:10px"><tr><th>Item</th><th>Qty</th><th class="r">Price</th><th class="r">Amount</th></tr>
     ${live.map(i => `<tr><td>${h(i.desc)}${i.taxable ? '' : ' <span class="mute">(no tax)</span>'}</td><td>${i.qty}</td><td class="r">${$$(i.price)}</td><td class="r">${$$(i.qty * i.price)}</td></tr>`).join('')}
     ${opt.map(i => `<tr style="color:var(--mute)"><td>${h(i.desc)} <span class="pill">optional add-on</span></td><td>${i.qty}</td><td class="r">${$$(i.price)}</td><td class="r">+${$$(i.qty * i.price)}</td></tr>`).join('')}
@@ -676,9 +677,9 @@ VIEWS.doc = async id => {
     <div class="row noprint" style="margin-top:12px">
     ${est ? `${['draft', 'sent', 'declined'].includes(d.status) ? `<button class="wa" id="dsend">Send to customer</button><button class="ghost" id="dapp">Approved in person</button>` : ''}
       ${['approved', 'sent', 'draft'].includes(d.status) ? `<button ${d.status === 'approved' ? '' : 'class="ghost"'} id="dconv">Make invoice</button>` : ''}`
-    : !['paid', 'void'].includes(d.status) ? `<button id="dcol">Collect ${$$(due)}</button><button class="wa" id="dsend">Send invoice</button>${d.sp_invoice_id ? '<button class="ghost" id="dchk">Check payment</button>' : ''}` : ''}
+    : !['paid', 'void', 'refunded'].includes(d.status) ? `<button id="dcol">Collect ${$$(due)}</button><button class="wa" id="dsend">Send invoice</button>${d.sp_invoice_id ? '<button class="ghost" id="dchk">Check payment</button>' : ''}` : ''}
     ${editable ? `<button class="ghost" id="dedit">${ic('pencil', 'sm')}Edit</button>` : ''}<a class="btn ghost" target="_blank" href="/${est ? 'approve' : 'pay'}/${d.token}">${ic('external-link', 'sm')}Customer view</a><button class="ghost" onclick="print()">${ic('printer', 'sm')}Print / PDF</button>
-    ${isOffice() && d.paid === 0 && !['void', 'converted', 'paid'].includes(d.status) ? '<button class="ghost" id="dvoid">Void</button>' : ''}</div></div>
+    ${isOffice() && d.paid === 0 && !['void', 'converted', 'paid', 'refunded'].includes(d.status) ? '<button class="ghost" id="dvoid">Void</button>' : ''}</div></div>
     ${d.payments.length ? `<div class="card noprint"><h3>Payments</h3><table>${d.payments.map(p => `<tr><td>${ftt(p.created)}</td><td>${h(p.method.replace(/_/g, ' '))} <span class="mute">${h(p.card || '')}</span></td><td>${h(p.collector || 'online')}</td><td class="mute">${h(p.ext_ref || '')}</td><td class="r">${$$(p.amount)}</td></tr>`).join('')}</table></div>` : ''}
     <div class="card noprint"><h3>History</h3>${d.activity.map(a => `<div class="hist"><time>${fts(a.created)}</time><span>${h(a.text)}${a.user ? ' · ' + h(a.user) : ''}</span></div>`).join('')}</div>`;
   const on = (sel, fn) => { const b = $(sel); if (b) b.onclick = guard(fn); };
@@ -687,6 +688,7 @@ VIEWS.doc = async id => {
   on('#dapp', async () => { if (!confirm('Mark this estimate as approved by the customer? A job will be created for scheduling.')) return;
     const selected = opt.length ? d.items.map((i, n) => i.optional && confirm(`Did the customer also want: ${i.desc} (+${$$(i.qty * i.price)})?`) ? n : -1).filter(n => n >= 0) : [];
     await api('/docs/' + id, {method: 'PUT', body: {status: 'approved', selected}}); toast('Approved. Job created.'); render(); });
+  if ($('#dteam')) $('#dteam').onchange = guard(async e => { await api(`/docs/${id}/team`, {method: 'PUT', body: {team: Number(e.target.value)}}); toast('Team changed'); render(); });
   on('#dvoid', async () => { if (confirm('Void this ' + d.kind + '?')) { await api('/docs/' + id, {method: 'PUT', body: {status: 'void'}}); render(); } });
   on('#dchk', async () => { const r = await api(`/docs/${id}/sync-status`, {method: 'POST'}); toast(r.recorded ? 'Payment found and recorded' : 'No new payment in ScanPay yet'); render(); });
 };
@@ -820,12 +822,12 @@ window.editCustomer = (c = {}) => modal(`<h2>${c.id ? 'Edit' : 'New'} customer</
 // ---------- lists ----------
 const docsView = kind => async () => {
   const ds = await api('/docs?kind=' + kind), f = window['_df' + kind] || '';
-  const sts = kind === 'invoice' ? ['open', 'partial', 'paid', 'void'] : ['draft', 'sent', 'approved', 'declined', 'converted'];
+  const sts = kind === 'invoice' ? ['open', 'partial', 'paid', 'refunded', 'void'] : ['draft', 'sent', 'approved', 'declined', 'converted'];
   $('#main').innerHTML = `<div class="row"><h2 class="grow">${kind === 'invoice' ? 'Invoices' : 'Estimates'}</h2><select style="width:auto" onchange="window._df${kind}=this.value;render()"><option value="">All statuses</option>${sts.map(s => `<option value="${s}" ${s === f ? 'selected' : ''}>${cap(s)}</option>`).join('')}</select>
     <button onclick="docEditor('${kind}')">+ New ${kind}</button></div>
     <div class="card scroll"><table><tr><th>#</th><th>Date</th><th>Customer</th><th>Job</th><th class="r">Total</th>${kind === 'invoice' ? '<th class="r">Due</th><th>Due date</th>' : '<th>Valid until</th>'}<th>Status</th></tr>
     ${ds.filter(d => !f || d.status === f).map(d => `<tr class="click" onclick="location.hash='doc/${d.id}'"><td>${d.id}</td><td>${ft(d.created)}</td><td>${h(d.customer)}${spTag(d.origin)}</td><td>${h(d.job || '')}</td><td class="r">${$$(d.total)}</td>
-      ${kind === 'invoice' ? `<td class="r">${d.status === 'void' ? '' : $$(d.total - d.paid)}</td><td style="color:${['open', 'partial'].includes(d.status) && d.due_date < today() ? 'var(--bad)' : 'inherit'}">${fd(d.due_date)}</td>` : `<td>${fd(d.valid_until)}</td>`}<td>${pill(d.status)}</td></tr>`).join('') || '<tr><td class="mute" colspan=8>Nothing here yet.</td></tr>'}</table></div>`;
+      ${kind === 'invoice' ? `<td class="r">${['void', 'refunded'].includes(d.status) ? '' : $(d.total - d.paid)}</td><td style="color:${['open', 'partial'].includes(d.status) && d.due_date < today() ? 'var(--bad)' : 'inherit'}">${fd(d.due_date)}</td>` : `<td>${fd(d.valid_until)}</td>`}<td>${pill(d.status)}</td></tr>`).join('') || '<tr><td class="mute" colspan=8>Nothing here yet.</td></tr>'}</table></div>`;
 };
 VIEWS.invoices = docsView('invoice'); VIEWS.estimates = docsView('estimate');
 
@@ -944,7 +946,7 @@ VIEWS.team = async () => {
 };
 window.editUser = async (u = {}) => {
   const boss = has('team'), self = u.id === ME.id, canRole = boss && !self && (u.role !== 'owner' || ME.role === 'owner');
-  const spm = boss && ME.scanpay ? await api('/scanpay/members').catch(() => []) : [];
+  const multi = (ME.teams || []).length > 1, spm = boss && ME.scanpay ? await api('/scanpay/members?team=' + (u.sp_team || 0)).catch(() => []) : [];
   const roles = ['tech', 'admin', ...(ME.role === 'owner' ? ['owner'] : [])], role0 = u.role || 'tech';
   const defs = r => (ME.roleDefaults[r] || []).filter(p => AKEYS().includes(p)), extra = r => (ME.roleDefaults[r] || []).filter(p => !AKEYS().includes(p) && p !== '*');
   const start = u.id && Array.isArray(u.perms) && u.role !== 'owner' ? u.perms : defs(role0);
@@ -955,6 +957,7 @@ window.editUser = async (u = {}) => {
     <div id="accbox"><label>Access <span class="mute" style="font-weight:400">· starts from the role, tick or untick to customise</span></label><div class="accgrid">${ME.access.map(([k, l, d]) => `<label class="acc"><input type="checkbox" data-p="${k}" ${start.includes(k) ? 'checked' : ''}><div><b>${l}</b><span>${d}</span></div></label>`).join('')}</div>
     <button type="button" class="ghost sm" id="accreset">Reset to the role's usual access</button></div><div class="hint" id="ownernote" hidden>Owners can open everything, so there is nothing to choose here.</div>` : ''}
   ${boss ? `<label>How does this person take payment in the field?</label><select name="pay_mode"><option value="link" ${u.pay_mode !== 'app' ? 'selected' : ''}>No ScanPay app: QR code, pay link, cash or check</option><option value="app" ${u.pay_mode === 'app' ? 'selected' : ''}>Has the ScanPay app: Tap to Pay on their phone</option></select>` : ''}
+  ${boss && u.id && multi ? `<label>ScanPay team</label><select name="sp_team">${ME.teams.map(t => `<option value="${t.id}" ${t.id === (u.sp_team || 0) ? 'selected' : ''}>${h(t.name)}</option>`).join('')}</select><div class="hint">Invoices for this person's jobs are sent to this team in ScanPay.</div>` : ''}
   ${boss && u.id ? `<label>ScanPay team member</label><select name="sp_member_id"><option value="">Not linked</option>${spm.map(x => `<option value="${h(x.memberId)}" ${x.memberId === u.sp_member_id ? 'selected' : ''}>${h(x.name)} ${h(x.email || '')}</option>`).join('')}${u.sp_member_id && !spm.some(x => x.memberId === u.sp_member_id) ? `<option selected value="${h(u.sp_member_id)}">${h(u.sp_member_id)}</option>` : ''}</select>
     <div class="hint">${ME.scanpay ? 'Needed for Tap to Pay, and so payments they take in the ScanPay app are credited to them here.' : 'Connect ScanPay first (Settings) to see your ScanPay team here.'}</div>` : ''}
   <div class="row"><div style="width:130px"><label>Calendar colour</label><input type="color" name="color" value="${h(u.color || '#6366f1')}"></div>
@@ -967,6 +970,8 @@ window.editUser = async (u = {}) => {
   const showAcc = () => { if (!f.querySelector('#accbox')) return; f.querySelector('#accbox').hidden = role() === 'owner'; f.querySelector('#ownernote').hidden = role() !== 'owner'; };
   f.querySelectorAll('[name=role]').forEach(r => r.onchange = () => { setDefs(); showAcc(); }); showAcc();
   if (f.querySelector('#accreset')) f.querySelector('#accreset').onclick = setDefs;
+  if (f.sp_team) f.sp_team.onchange = async () => { const ms = await api('/scanpay/members?team=' + f.sp_team.value).catch(() => []);
+    f.sp_member_id.innerHTML = '<option value="">Not linked</option>' + ms.map(x => `<option value="${h(x.memberId)}">${h(x.name)} ${h(x.email || '')}</option>`).join(''); };
   f.onsubmit = async e => { e.preventDefault(); const b = formData(f); if (!b.password) delete b.password;
     if (canRole) { b.role = role(); const got = boxes().filter(x => x.checked).map(x => x.dataset.p), d = defs(b.role);
       b.perms = b.role === 'owner' || (got.length === d.length && got.every(p => d.includes(p))) ? null : [...extra(b.role), ...got]; } else delete b.role;
@@ -993,7 +998,8 @@ VIEWS.settings = async () => {
     <div class="card" ${sec('payments')}><h3>Payments with ScanPay</h3><p class="mute" style="margin-top:0">Cards, Apple Pay, Google Pay, bank transfers and Tap to Pay, all landing on the right job and customer.</p>
       ${srow('credit-card', 'ScanPay account', 'Add SCANPAY_TOKEN to the .env file, then restart the app.', ok(ME.scanpay, 'Connected', 'Not connected'))}
       ${srow('zap', 'Instant payment updates', 'In ScanPay → Integrations, add this address so payments show up here within seconds:', ok(ME.webhook, 'Ready', 'Secret missing'), copy(ME.base + '/webhooks/scanpay'))}
-      ${srow('globe', 'Customer links', 'Pay and approve links use your public web address. Set BASE_URL in the .env file.', ok(!localOnly(), 'Work anywhere', 'This computer only'))}</div>
+      ${srow('globe', 'Customer links', localOnly() ? 'Pay links already work for customers anywhere, because they open ScanPay’s own page. Estimate links, the request form and instant payment updates need this app to be on the internet. Once it is, type its address here.' : 'Estimate, invoice and request-form links all use the address below.', ok(!localOnly(), 'Work anywhere', 'This computer only'), `<div class="row" style="margin-top:8px"><input name="public_url" class="grow" value="${h(ME.public_url || '')}" placeholder="https://service.mybusiness.com"><button class="sm">Save</button></div><div class="hint">Leave empty to use this computer only. The address must really lead to this app (hosting or a tunnel), typing it here does not put the app online.</div>`)}
+      ${ME.scanpay ? `<h3 style="margin-top:22px">ScanPay teams</h3><p class="mute" style="margin-top:0">Optional. Only needed if your business has more than one team in ScanPay. Each team has its own API token. An invoice goes to the team of the technician on the job.</p><div id="spteams" class="mute">Loading…</div><button type="button" class="ghost sm" id="spteamadd" style="margin-top:10px">${ic('plus', 'sm')}Add another team</button>` : ''}</div>
     <div class="card" ${sec('messaging')}><h3>WhatsApp and new leads</h3><p class="mute" style="margin-top:0">Both are optional. Without them you add leads by hand and replies open WhatsApp on your own phone.</p>
       ${srow('inbox', 'WhatsApp chats become leads', 'In Meta → WhatsApp → Configuration, set the callback address to:', ok(ME.wa.intake, 'Automatic', 'Added by hand'), copy(ME.base + '/webhooks/whatsapp'))}
       ${srow('send', 'Replies from your business number', 'Send replies from inside the lead instead of your personal WhatsApp.', ok(ME.wa.send, 'On', 'Opens WhatsApp'))}
@@ -1009,6 +1015,21 @@ VIEWS.settings = async () => {
     el.innerHTML = (!r ? 'Not synced yet.' : `Last sync ${ago(r.at.slice(0, 19))} (${h(r.by)}, ${r.days ? 'last ' + r.days + ' days' : 'everything'}): ` + (r.ok === false ? '<span class="err">stopped: ' + h(r.error) + '</span>'
       : `<b>${r.invoices.added}</b> invoices, <b>${r.payments}</b> payments, <b>${r.jobs.added}</b> jobs and <b>${r.customers.added}</b> customers added; ${r.customers.linked} customers matched, ${r.invoices.changed} invoices updated, ${r.refunds} refunds.`))
       + (every ? `<br>Also runs by itself every ${every} minutes for the last 7 days.` : '') + (r && r.warnings.length ? '<br><b>Check these:</b><br>' + r.warnings.map(h).join('<br>') : ''); };
+  const fresh = () => { ME = null; delete $('#app').dataset.shell; render(); };
+  const teamForm = (t = {}) => { const m = modal(`<h2>${t.id !== undefined ? 'Edit ' + h(t.name) : 'Add a ScanPay team'}</h2><form>
+    <label>Team name</label><input name="name" value="${h(t.name || '')}" placeholder="Plumbing crew" required><div class="hint">Only used inside this app, so you can tell the teams apart.</div>
+    ${t.main ? '<div class="hint" style="margin-top:12px">This is your main team. Its token is SCANPAY_TOKEN in the .env file.</div>' : `<label>API token of this team</label><input name="token" type="password" autocomplete="off" placeholder="${t.id ? 'Ends in ' + h(t.token_end) + '. Leave empty to keep it' : 'Paste the token from ScanPay'}" ${t.id ? '' : 'required'}><div class="hint">In the ScanPay app, switch to that team, then copy its API token from Integrations.</div>
+    <label>Webhook secret of this team (optional)</label><input name="webhook_secret" type="password" autocomplete="off" placeholder="${t.webhook ? 'Saved. Leave empty to keep it' : 'Needed for instant payment updates'}"><div class="hint">Each team needs its own secret. Use the same address as the main team: ${h(ME.base)}/webhooks/scanpay</div>`}
+    <div class="err"></div><br><button class="big">${t.id !== undefined ? 'Save' : 'Check the token and add'}</button></form>`);
+    m.querySelector('form').onsubmit = async e => { e.preventDefault(); const b = formData(e.target); if (t.id !== undefined && !b.webhook_secret) delete b.webhook_secret;
+      try { const r = await api('/scanpay/teams' + (t.id !== undefined ? '/' + t.id : ''), {method: t.id !== undefined ? 'PUT' : 'POST', body: b}); m.remove(); toast(t.id !== undefined ? 'Saved' : `Team added. ScanPay shows ${r.members} people in it.`, 4000); fresh(); } catch (x) { m.querySelector('.err').textContent = x.message; } }; };
+  const loadTeams = () => api('/scanpay/teams').then(ts => { window._teams = ts; $('#spteams').innerHTML = ts.map(t => `<div class="srow"><span class="chip">${ic('users')}</span><div class="grow"><b>${h(t.name)}</b>${t.main ? ' <span class="tagc">Main</span>' : ''}<div class="mute">Token ends in ${h(t.token_end)} · ${t.people} people here · ${t.invoices} invoices sent · instant updates ${t.webhook ? 'ready' : 'off (no secret)'}</div></div>
+      <button type="button" class="ghost sm" onclick="teamEdit(${t.id})">Edit</button>${t.main ? '' : `<button type="button" class="ghost sm" onclick="teamDel(${t.id})">Remove</button>`}</div>`).join(''); }).catch(x => { $('#spteams').textContent = x.message; });
+  window.teamEdit = id => teamForm(window._teams.find(t => t.id === id));
+  window.teamDel = guard(async id => { const t = window._teams.find(x => x.id === id);
+    if (!confirm(`Remove ${t.name}? Its token is forgotten and its ${t.people} people move to the main team. Invoices already sent to it stay here, but can no longer be checked or refunded from this app.`)) return;
+    await api('/scanpay/teams/' + id, {method: 'DELETE'}); toast('Team removed'); fresh(); });
+  if ($('#spteams')) { loadTeams(); $('#spteamadd').onclick = () => teamForm(); }
   if (ME.scanpay) api('/scanpay/sync').then(r => showSync(r.last, r.every)).catch(() => {});
   $('#spgo').onclick = guard(async () => { const b = $('#spgo'); b.disabled = true;
     try { showSync(await api('/scanpay/sync', {method: 'POST', body: {days: Number($('#spdays').value)}})); toast('Sync finished'); } finally { b.disabled = false; } });
