@@ -431,8 +431,8 @@ async function doSync({ days = 0, by = 'automatic' } = {}) {
     // 3. Refunds started inside the ScanPay app (ScanPay only sends a refund webhook for refunds started by this app).
     for (const p of await spAll('/connect/v1/payments?status=REFUNDED', 'payments').catch(e => (warn('Refund list', e), []))) {
       const mine = one('SELECT * FROM payments WHERE ext_ref=?', p.id);
-      if (!mine || one('SELECT 1 FROM payments WHERE ext_ref LIKE ?', `refund-of-${p.id}-%`)) continue;
-      if (recordPayment({ invoice_id: mine.invoice_id, amount: -mine.amount, method: 'refund', ext_ref: `refund-of-${p.id}-sync` })) res.refunds++;
+      if (!mine) continue;
+      try { res.refunds += await settleRefund(mine, warn); } catch (e) { warn('Refund of ' + p.id, e); }
     }
 
     // 4. Jobs made in the ScanPay app. The app jobs are never sent to ScanPay, so every job there is a ScanPay-made one.
@@ -992,17 +992,61 @@ route('GET', '/api/payments', ({ user, url }) => {
   if (!can(user, 'jobs')) { sql += ' AND p.collected_by=?'; a.push(user.id); } // techs see what they collected
   return q(sql + ' ORDER BY p.id DESC', ...a);
 });
-// Refund a ScanPay payment (owner only). It is recorded when the payment.refunded webhook arrives.
+// Refunds. A refund is recorded with its exact amount from one of three places:
+//  1. the payment.refunded webhook (amountRefunded),
+//  2. the amount this app asked ScanPay to refund, once ScanPay lists the payment as refunded (covers a missed webhook),
+//  3. a person recording a refund that was made elsewhere (ScanPay app, cash).
+// ScanPay's API does not say how much of a payment was refunded, so a part refund made in the ScanPay app is never guessed.
+const refKey = pay => pay.ext_ref || 'local' + pay.id;
+const refundedOf = pay => -one('SELECT COALESCE(SUM(amount),0) s FROM payments WHERE ext_ref LIKE ?', 'refund-of-' + refKey(pay) + '-%').s;
+function applyRefund(orig, amount, id, by) {
+  const ok = recordPayment({ invoice_id: orig.invoice_id, amount: -money(amount), method: 'refund', ext_ref: `refund-of-${refKey(orig)}-${id}`, collected_by: by || null });
+  run("UPDATE jobs SET status='completed' WHERE id=? AND status='paid' AND (SELECT status FROM docs WHERE id=?)!='paid'", orig.job_id, orig.invoice_id);
+  return ok;
+}
+// ScanPay lists this payment as refunded. Returns how many refunds were recorded.
+async function settleRefund(orig, warn = () => {}) {
+  let n = 0;
+  for (const m of q("SELECT k, v FROM settings WHERE k LIKE 'refund:%'")) {
+    let meta; try { meta = JSON.parse(m.v); } catch { continue; }
+    if (meta.payment_id !== orig.id || !meta.amount) continue;
+    if (applyRefund(orig, meta.amount, m.k.slice(7), meta.by)) n++;
+  }
+  if (n || refundedOf(orig) > 0) return n;
+  // Refunded in the ScanPay app. Only a full refund has a known amount.
+  const d = one('SELECT sp_invoice_id FROM docs WHERE id=?', orig.invoice_id);
+  const inv = d?.sp_invoice_id ? (await scanpay('GET', '/connect/v1/invoices/' + d.sp_invoice_id).catch(() => null))?.data : null;
+  if (inv && inv.status === 'REFUNDED') return applyRefund(orig, orig.amount, 'sync', null) ? 1 : 0;
+  warn('Invoice #' + orig.invoice_id, new Error(`was partly refunded in the ScanPay app. ScanPay does not report the amount, so open Payments, press Refund on that payment and choose "Already refunded" to enter it.`));
+  return 0;
+}
+async function checkRefund(payId) {
+  const orig = one('SELECT * FROM payments WHERE id=?', payId); if (!orig || !SP_TOKEN) return;
+  const list = await spAll('/connect/v1/payments?status=REFUNDED', 'payments').catch(() => []);
+  if (list.some(p => p.id === orig.ext_ref)) await settleRefund(orig).catch(() => {});
+}
 route('POST', '/api/payments/:id/refund', async ({ user, body, p }) => {
   if (!can(user, 'refunds')) throw httpErr(403, 'You do not have access to refunds');
   const pay = one('SELECT * FROM payments WHERE id=? AND amount>0', p.id); if (!pay) throw httpErr(404, 'Payment not found');
   if (!pay.ext_ref || ['cash', 'check', 'transfer', 'other'].includes(pay.method)) throw httpErr(400, 'Cash, check and transfer payments are refunded by hand');
-  const refunded = -one('SELECT COALESCE(SUM(amount),0) s FROM payments WHERE ext_ref LIKE ?', 'refund-of-' + pay.ext_ref + '-%').s;
+  const refunded = refundedOf(pay);
   const amount = money(body.amount || pay.amount - refunded);
-  if (amount <= 0 || amount > pay.amount - refunded + 0.004) throw httpErr(400, 'Amount is more than what is left to refund');
+  if (amount <= 0 || amount > pay.amount - refunded + 0.004) throw httpErr(400, `Only ${money(pay.amount - refunded).toFixed(2)} is left to refund on this payment`);
   const r = await scanpay('POST', '/connect/v1/refunds/initiate', { originalPaymentId: pay.ext_ref, amount: amount.toFixed(2), reason: String(body.reason || 'Refund') });
-  setting('refund:' + r.data.id, JSON.stringify({ payment_id: pay.id, by: user.id }));
-  return { ok: true, status: r.data.status };
+  setting('refund:' + r.data.id, JSON.stringify({ payment_id: pay.id, by: user.id, amount }));
+  act('doc', pay.invoice_id, user, `Refund of ${amount.toFixed(2)} sent to ScanPay (${String(body.reason || 'Refund').slice(0, 80)})`);
+  for (const ms of [5000, 20000, 60000]) setTimeout(() => checkRefund(pay.id).catch(() => {}), ms).unref(); // in case the webhook cannot reach this app
+  return { ok: true, status: r.data.status, amount };
+});
+// Record a refund that was already made somewhere else (in the ScanPay app, or cash handed back). Moves no money.
+route('POST', '/api/payments/:id/record-refund', ({ user, body, p }) => {
+  if (!can(user, 'refunds')) throw httpErr(403, 'You do not have access to refunds');
+  const pay = one('SELECT * FROM payments WHERE id=? AND amount>0', p.id); if (!pay) throw httpErr(404, 'Payment not found');
+  const left = money(pay.amount - refundedOf(pay)), amount = money(body.amount);
+  if (!(amount > 0) || amount > left + 0.004) throw httpErr(400, `Only ${left.toFixed(2)} is left to refund on this payment`);
+  applyRefund(pay, amount, 'manual-' + Date.now(), user.id);
+  act('doc', pay.invoice_id, user, `Refund of ${amount.toFixed(2)} recorded by hand (${String(body.reason || 'made outside this app').slice(0, 80)})`);
+  return { ok: true };
 });
 route('GET', '/api/disputes', ({ user }) => {
   if (!can(user, 'refunds') && !can(user, 'reports')) throw httpErr(403, 'Not allowed');
@@ -1113,10 +1157,8 @@ route('POST', '/webhooks/scanpay', ({ raw, req }) => {
   if (ev.eventName === 'payment.refunded') {
     const meta = JSON.parse(setting('refund:' + e.transactionId) || 'null');
     const orig = meta ? one('SELECT * FROM payments WHERE id=?', meta.payment_id) : one('SELECT * FROM payments WHERE ext_ref=?', e.originalPaymentId || e.paymentId || '');
-    if (orig) {
-      recordPayment({ invoice_id: orig.invoice_id, amount: -Number(e.amountRefunded), method: 'refund', ext_ref: `refund-of-${orig.ext_ref}-${e.transactionId}`, collected_by: meta?.by || null });
-      run("UPDATE jobs SET status='completed' WHERE id=? AND status='paid' AND (SELECT status FROM docs WHERE id=?)!='paid'", orig.job_id, orig.invoice_id);
-    } else console.warn('payment.refunded for unknown payment', e.transactionId);
+    if (orig) applyRefund(orig, Number(e.amountRefunded), e.transactionId, meta?.by);
+    else console.warn('payment.refunded for unknown payment', e.transactionId);
   }
   if (ev.eventName === 'dispute.created') console.warn(`DISPUTE on payment ${e.paymentId}: $${e.disputeAmount}, respond in the ScanPay app by ${e.responseDueBy}`);
   return { received: true };

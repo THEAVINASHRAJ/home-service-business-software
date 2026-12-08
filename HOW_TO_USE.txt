@@ -225,6 +225,20 @@ TEAM AND ACCESS
 - Owners can always open everything, and there must always be at least one active owner.
 - Untick "This person can sign in" to switch off a login without losing their history.
 
+REFUNDS AND DISPUTES
+--------------------
+- Refund: Payments > Refund on the payment. Type the amount (all of it, or part) and a reason.
+    "Refund the card through ScanPay" sends the money back to the customer's card.
+    "Already refunded, just record it" moves no money. Use it when the refund was made in the ScanPay app,
+    or you handed back cash or a check.
+- The refund shows on the invoice with the exact amount, usually within a minute.
+- A part refund made inside the ScanPay app cannot be read automatically, because ScanPay does not report the
+  amount. The sync tells you which invoice, and you record the amount with "Already refunded".
+- Dispute (chargeback): when a customer asks their bank to reverse a charge, ScanPay tells the app and a red
+  notice appears at the top of Payments with the amount and the date to answer by. You answer in the ScanPay
+  app. Use the signed job, the photos and the invoice from here as your proof. This notice needs the ScanPay
+  webhook (part 7), so it only works once the app is online.
+
 NOT INCLUDED YET
 ----------------
 - Automatic text or email reminders (reminders are one click from Home, but a person sends them).
