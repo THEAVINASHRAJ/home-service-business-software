@@ -88,7 +88,7 @@ input,select,textarea{font:inherit;padding:8px 11px;border:1px solid #dcdeea;bor
 input:hover,select:hover,textarea:hover{border-color:#c3c6da}input:focus,select:focus,textarea:focus{outline:0;border-color:#8184f3;box-shadow:var(--ring)}
 input::placeholder,textarea::placeholder{color:#9ea3b8}input:disabled,select:disabled{background:#f4f5f9;color:var(--mute);cursor:not-allowed}
 select{appearance:none;-webkit-appearance:none;-moz-appearance:none;padding-right:34px;background-image:var(--chev);background-repeat:no-repeat;background-position:right 10px center;background-size:16px;cursor:pointer;text-overflow:ellipsis}
-input[type=checkbox]{width:17px;height:17px;padding:0;flex:none;accent-color:var(--brand);box-shadow:none;cursor:pointer}input[type=color]{padding:3px;height:38px;cursor:pointer}
+input[type=checkbox],input[type=radio]{width:17px;height:17px;padding:0;flex:none;accent-color:var(--brand);box-shadow:none;cursor:pointer}input[type=color]{padding:3px;height:38px;cursor:pointer}
 input[type=date],input[type=time]{min-height:37px}textarea{resize:vertical;line-height:1.45}
 label{display:block;font-size:12.5px;font-weight:550;color:var(--ink2);margin:12px 0 5px}label.ck{display:flex;gap:9px;align-items:center;color:var(--ink);font-size:14px;font-weight:400;margin:6px 0;cursor:pointer}
 .search{position:relative;flex:1;min-width:200px}.search .ic{position:absolute;left:11px;top:50%;transform:translateY(-50%);color:#9ea3b8}.search input{padding-left:35px}
@@ -832,21 +832,37 @@ VIEWS.invoices = docsView('invoice'); VIEWS.estimates = docsView('estimate');
 VIEWS.payments = async () => {
   const from = window._pf || addDays(today(), -90), to = window._pt || today();
   const ps = await api(`/payments?from=${from}&to=${to}`); window._ps = ps;
+  const disputes = has('refunds') || has('reports') ? await api('/disputes').catch(() => []) : [];
   const tot = ps.filter(p => p.status === 'succeeded').reduce((s, p) => s + p.amount, 0);
   $('#main').innerHTML = `<div class="row"><h2 class="grow">${isOffice() ? 'Payments' : 'Payments I collected'}</h2><input type="date" value="${from}" style="width:auto" onchange="window._pf=this.value;render()"> to <input type="date" value="${to}" style="width:auto" onchange="window._pt=this.value;render()">
     <button class="ghost" onclick="csv()">${ic('download', 'sm')}Export</button></div><p class="sub">${ps.length} transaction${ps.length === 1 ? '' : 's'} · <b>${$$(tot)}</b> collected after refunds. Every payment is tied to its invoice, job and customer.</p>
+    ${disputes.length ? `<div class="card" style="border-color:#fecdca;background:#fffbfa"><div class="row" style="flex-wrap:nowrap;align-items:flex-start"><span class="chip r" style="width:36px;height:36px;border-radius:10px;display:grid;place-items:center;flex:none">${ic('circle-alert')}</span><div class="grow"><h3 style="margin-bottom:2px">${disputes.length} payment dispute${disputes.length === 1 ? '' : 's'}</h3>
+      <div class="mute">A customer asked their bank to reverse a charge. Answer in the ScanPay app before the date shown, with the signed job, photos and invoice from here as proof.</div>
+      ${disputes.map(d => `<div class="hist"><time>${ft(d.received)}</time><span>Payment <b>${h(d.paymentId || '')}</b> · ${d.disputeAmount ? $$(d.disputeAmount) : ''}${d.reason ? ' · ' + h(d.reason) : ''}${d.responseDueBy ? ' · <b>answer by ' + h(String(d.responseDueBy).slice(0, 10)) + '</b>' : ''}</span></div>`).join('')}</div></div></div>` : ''}
     <div class="card scroll"><table><tr><th>Date</th><th>Customer</th><th>Job</th><th>Invoice</th><th>Method</th><th>Collected by</th><th class="r">Amount</th><th class="r">Tip</th><th>ScanPay ref</th><th></th></tr>
     ${ps.map(p => `<tr><td>${ftt(p.created)}</td><td>${h(p.customer)}</td><td>${p.job_id ? `<a href="#job/${p.job_id}">${h(p.job)}</a>` : ''}</td><td><a href="#doc/${p.invoice_id}">#${p.invoice_id}</a></td><td>${h(p.method.replace(/_/g, ' '))} <span class="mute">${h(p.card || '')}</span></td><td>${h(p.collector || (['cash', 'check', 'transfer', 'other'].includes(p.method) ? '—' : 'Online'))}</td><td class="r">${$$(p.amount)}</td><td class="r">${p.tip ? $$(p.tip) : ''}</td><td class="mute">${h(p.ext_ref || '')}</td>
-    <td>${has('refunds') && p.ext_ref && p.amount > 0 && !['cash', 'check', 'transfer', 'other'].includes(p.method) ? `<button class="ghost sm" onclick="refund(${p.id}, ${p.amount})">Refund</button>` : ''}</td></tr>`).join('')}</table></div>`;
+    <td>${has('refunds') && p.amount > 0 ? `<button class="ghost sm" onclick="refund(${p.id})">Refund</button>` : ''}</td></tr>`).join('')}</table></div>`;
 };
 window.csv = () => { const rows = [['Date', 'Customer', 'Job', 'Invoice', 'Method', 'Card', 'Collected by', 'Amount', 'Tip', 'Reference'], ...window._ps.map(p => [p.created, p.customer, p.job || '', p.invoice_id, p.method, p.card || '', p.collector || 'Online', p.amount, p.tip || 0, p.ext_ref || ''])];
   const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([rows.map(r => r.map(c => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\n')], {type: 'text/csv'})); a.download = `payments-${today()}.csv`; a.click(); };
-window.refund = guard(async (id, amount) => {
-  const a = prompt(`Refund how much? (max ${$$(amount)})`, amount.toFixed(2)); if (!a) return;
-  const reason = prompt('Reason (shown in ScanPay)', 'Customer refund') || 'Refund';
-  await api(`/payments/${id}/refund`, {method: 'POST', body: {amount: Number(a), reason}});
-  toast('Refund started. It shows here once ScanPay confirms it.');
-});
+window.refund = id => { const p = window._ps.find(x => x.id === id), manual = ['cash', 'check', 'transfer', 'other'].includes(p.method) || !p.ext_ref || !ME.scanpay;
+  const done = -window._ps.filter(x => x.amount < 0 && x.invoice_id === p.invoice_id && String(x.ext_ref || '').startsWith('refund-of-' + (p.ext_ref || 'local' + p.id) + '-')).reduce((n, x) => n + x.amount, 0), left = money(p.amount - done);
+  if (left <= 0) return toast('This payment has already been refunded in full');
+  const m = modal(`<h2>Refund payment</h2>
+    <div class="card" style="background:#f8f8fd;box-shadow:none;margin-bottom:6px"><div class="row"><div class="grow"><b>${h(p.customer)}</b><div class="mute">Invoice #${p.invoice_id} · ${h(cap(p.method))} ${h(p.card || '')} · ${ft(p.created)}</div></div><div class="r"><b>${$$(p.amount)}</b>${done ? `<div class="mute">${$$(done)} already refunded</div>` : ''}</div></div></div>
+    <form><div class="row"><div style="width:170px"><label>Amount to refund</label><input name="amount" type="number" step="0.01" min="0.01" max="${left.toFixed(2)}" value="${left.toFixed(2)}" required></div>
+    <div class="grow"><label>Reason</label><input name="reason" value="Customer refund" maxlength="80"></div></div><div class="hint">You can refund up to ${$$(left)}. Enter a smaller amount for a part refund.</div>
+    <label>How is the money going back?</label>
+    ${manual ? '' : `<label class="acc"><input type="radio" name="how" value="scanpay" checked><div><b>Refund the card through ScanPay</b><span>ScanPay sends the money back to the customer's card. It shows here once ScanPay confirms it, usually within a minute.</span></div></label>`}
+    <label class="acc"><input type="radio" name="how" value="record" ${manual ? 'checked' : ''}><div><b>Already refunded, just record it</b><span>Use this when the refund was made in the ScanPay app, or you handed back cash or a check. No money moves.</span></div></label>
+    <div class="err"></div><div class="row" style="margin-top:14px"><button type="button" class="ghost" onclick="this.closest('.modal').remove()">Cancel</button><button class="bad grow" id="rgo"></button></div></form>`);
+  const f = m.querySelector('form'), how = () => f.querySelector('[name=how]:checked').value, label = () => m.querySelector('#rgo').textContent = (how() === 'scanpay' ? 'Refund ' : 'Record refund of ') + $$(Number(f.amount.value) || 0);
+  f.oninput = label; label();
+  f.onsubmit = async e => { e.preventDefault(); const btn = m.querySelector('#rgo'); btn.disabled = true;
+    try { const body = {amount: Number(f.amount.value), reason: f.reason.value};
+      if (how() === 'scanpay') { await api(`/payments/${id}/refund`, {method: 'POST', body}); m.remove(); toast('Refund sent to ScanPay. It will show here in a moment.', 4500); setTimeout(() => location.hash === '#payments' && render(), 7000); }
+      else { await api(`/payments/${id}/record-refund`, {method: 'POST', body}); m.remove(); toast('Refund recorded'); render(); }
+    } catch (x) { m.querySelector('.err').textContent = x.message; btn.disabled = false; } }; };
 
 VIEWS.pricebook = async () => {
   const ps = await api('/pricebook'); PB = null; window._pb = ps;
