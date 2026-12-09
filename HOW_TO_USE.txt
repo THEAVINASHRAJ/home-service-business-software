@@ -265,6 +265,19 @@ CUSTOMER LINKS AND YOUR WEB ADDRESS
   https://service.mybusiness.com) and press Save. Typing an address does not put the app online by itself.
 - A 100% refunded invoice shows as Refunded. A part refund stays Partial.
 
+CONNECTING OTHER APPS (ZAPIER, MAKE AND OTHERS)
+-----------------------------------------------
+Settings > Integrations. Optional.
+- API key: lets another app sign in to read things, or to add leads and customers. Press New key, name it,
+  choose "Read only" or "Read and write", and copy the key. It is shown once. Remove a key to cut an app off.
+- Webhook: the app tells another app the moment something happens (new lead, job completed, invoice paid,
+  payment received, refund and more). Press New webhook and paste the address the other app gives you.
+  "Send test" checks it. "Recent deliveries" shows what was sent and whether it arrived.
+- Zapier: use "Webhooks by Zapier". "Catch Hook" to receive events from here, "POST" to add leads here.
+- Other apps on the internet can only call this app once it is online. Webhooks going out work from this
+  computer too.
+- The full list of addresses, fields and events is in the file API.md.
+
 NOT INCLUDED YET
 ----------------
 - Automatic text or email reminders (reminders are one click from Home, but a person sends them).

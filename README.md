@@ -35,9 +35,10 @@ All screenshots show the demo company that comes with the app.
 5. [Take card payments with ScanPay](#take-card-payments-with-scanpay)
 6. [How payments work](#how-payments-work)
 7. [Use it on phones and send links to customers](#use-it-on-phones-and-send-links-to-customers)
-8. [Keep your data safe](#keep-your-data-safe)
-9. [If something goes wrong](#if-something-goes-wrong)
-10. [For developers](#for-developers)
+8. [Connect other apps](#connect-other-apps) (Zapier, Make, your website)
+9. [Keep your data safe](#keep-your-data-safe)
+10. [If something goes wrong](#if-something-goes-wrong)
+11. [For developers](#for-developers)
 
 ---
 
@@ -54,6 +55,7 @@ All screenshots show the demo company that comes with the app.
 | **Customers** | A profile for each customer: contact details, several addresses, tags, notes and their full history. |
 | **Price book** | Your standard services and parts, so everyone quotes the same price. Shows your margin. |
 | **Team** | Add your staff. Choose a role, then tick exactly what each person is allowed to open. |
+| **Integrations** | Connect Zapier, Make, n8n or your own website with API keys and webhooks. |
 | **Reports** | Money collected, profit, where leads come from, technician performance, who still owes you. |
 
 It works on a computer and on a phone.
@@ -196,6 +198,22 @@ The address `localhost` only works on the computer that runs the app. For your t
 4. Restart the app.
 
 If this part feels too technical, any web developer can do it for you in under an hour. Show them this page.
+
+---
+
+## Connect other apps
+
+The app can talk to other software, so you do not have to copy things by hand. Open **Settings → Integrations**.
+
+- **Webhooks** tell another app the moment something happens here: a new lead, a finished job, a paid invoice, a refund.
+  Example: every paid invoice adds a row to a Google Sheet.
+- **API keys** let another app look things up here, or add leads and customers.
+  Example: your website's contact form adds a lead.
+
+With Zapier, use the "Webhooks by Zapier" blocks: paste Zapier's address into **New webhook**, press **Send test**, done.
+Each webhook is signed, retried if it fails, and listed under "Recent deliveries" so you can see what was sent.
+
+The full list of addresses, fields and events is in [API.md](API.md).
 
 ---
 

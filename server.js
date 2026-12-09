@@ -1231,6 +1231,214 @@ route('POST', '/api/public/:token/pay', async ({ p }) => {
   return { url: synced.sp_checkout_url };
 }, { public: true });
 
+// ---------- integrations: API keys, public API (v1) and outgoing webhooks ----------
+// The usual pattern for connecting apps (Zapier, Make, n8n, custom code):
+//   in:  other apps call /api/v1/... with an API key   (Authorization: Bearer <key>)
+//   out: this app POSTs a signed JSON message to the web addresses you add, whenever something happens here
+db.exec(`CREATE TABLE IF NOT EXISTS api_keys(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, hash TEXT UNIQUE, tail TEXT, scope TEXT DEFAULT 'read', created_by INTEGER, created TEXT DEFAULT CURRENT_TIMESTAMP, last_used TEXT, revoked INTEGER DEFAULT 0);
+  CREATE TABLE IF NOT EXISTS hooks(id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT, events TEXT, secret TEXT, active INTEGER DEFAULT 1, source TEXT DEFAULT 'settings', fails INTEGER DEFAULT 0, created TEXT DEFAULT CURRENT_TIMESTAMP);
+  CREATE TABLE IF NOT EXISTS hook_log(id INTEGER PRIMARY KEY AUTOINCREMENT, hook_id INTEGER, event TEXT, event_id TEXT, status INTEGER, ms INTEGER, error TEXT, attempt INTEGER, at TEXT DEFAULT CURRENT_TIMESTAMP);
+  CREATE TABLE IF NOT EXISTS ev_state(entity TEXT, id INTEGER, status TEXT, PRIMARY KEY(entity, id))`);
+
+const EVENTS = {
+  'lead.created': 'A new lead arrives (WhatsApp, web form, phone or another app)', 'lead.won': 'A lead becomes a customer', 'lead.lost': 'A lead is marked lost',
+  'customer.created': 'A customer is added',
+  'job.created': 'A job is booked', 'job.status_changed': 'A job moves to any new status', 'job.completed': 'A job is finished', 'job.cancelled': 'A job is cancelled',
+  'estimate.created': 'An estimate is written', 'estimate.sent': 'An estimate is sent to the customer', 'estimate.approved': 'A customer approves an estimate', 'estimate.declined': 'A customer declines an estimate',
+  'invoice.created': 'An invoice is made', 'invoice.paid': 'An invoice is paid in full', 'invoice.refunded': 'An invoice is refunded in full', 'invoice.voided': 'An invoice is cancelled',
+  'payment.received': 'Any payment is recorded (card, Tap to Pay, bank, cash, check)', 'payment.refunded': 'A refund is recorded',
+};
+// What other apps see. Kept separate from the database columns so the API stays the same when the app changes inside.
+const iso = v => !v ? null : String(v).length === 19 ? String(v).replace(' ', 'T') + 'Z' : String(v);
+const miniCust = id => one('SELECT id,name,phone,email FROM customers WHERE id=?', id) || null;
+const miniUser = id => id ? one('SELECT id,name FROM users WHERE id=?', id) || null : null;
+const outCustomer = c => ({ id: c.id, name: c.name, company: c.company || '', type: c.type || 'residential', phone: c.phone || '', phone2: c.phone2 || '', email: c.email || '',
+  address: c.address || '', city: c.city || '', state: c.state || '', zip: c.zip || '', billing_address: c.billing_address || '', tags: String(c.tags || '').split(',').filter(Boolean),
+  source: c.source || '', notes: c.notes || '', archived: !!c.archived, created: iso(c.created) });
+const outLead = l => ({ id: l.id, name: l.name, phone: l.phone || '', email: l.email || '', address: l.address || '', city: l.city || '', zip: l.zip || '', source: l.source, service: l.service || '',
+  message: l.message || '', status: l.status, value: l.value || 0, follow_up: l.follow_up || null, lost_reason: l.lost_reason || '', customer_id: l.customer_id || null,
+  assigned_to: miniUser(l.assigned_to), created: iso(l.created), updated: iso(l.updated) });
+const outJob = j => ({ id: j.id, title: j.title, category: j.category, status: j.status, date: j.date || null, start: j.start || null, duration_minutes: j.duration || 0, address: j.address || '',
+  notes: j.notes || '', customer: miniCust(j.customer_id), technician: miniUser(j.tech_id), lead_id: j.lead_id || null, estimate_id: j.estimate_id || null, completed: iso(j.completed), created: iso(j.created) });
+const outDoc = d => ({ id: d.id, type: d.kind, status: d.status, customer: miniCust(d.customer_id), job_id: d.job_id || null,
+  items: JSON.parse(d.items || '[]').map(i => ({ description: i.desc, quantity: i.qty, unit_price: i.price, taxable: !!i.taxable, optional: !!i.optional })),
+  subtotal: d.subtotal, discount: d.discount || 0, tax: d.tax, total: d.total, ...(d.kind === 'invoice' ? { paid: d.paid, balance_due: money(d.total - d.paid), due_date: d.due_date || null } : { valid_until: d.valid_until || null, approved_at: iso(d.approved_at) }),
+  notes: d.notes || '', sent_at: iso(d.sent_at), link: `${BASE_URL}/${d.kind === 'invoice' ? 'pay' : 'approve'}/${d.token}`, created: iso(d.created) });
+const outPayment = p => ({ id: p.id, type: p.amount < 0 ? 'refund' : 'payment', amount: p.amount, tip: p.tip || 0, method: p.method, card: p.card || '', status: p.status, reference: p.ext_ref || '',
+  invoice_id: p.invoice_id, job_id: p.job_id || null, customer: miniCust(p.customer_id), collected_by: miniUser(p.collected_by), created: iso(p.created) });
+
+// Noticing what happened. Instead of adding a line to every screen action, the app compares each record with what it last
+// saw (ev_state). That way things made by the ScanPay sync, WhatsApp or the web form send events too.
+const WATCH = [
+  { entity: 'lead', table: 'leads', col: 'status', out: outLead, made: () => ['lead.created'], moved: l => ({ won: ['lead.won'], lost: ['lead.lost'] }[l.status] || []) },
+  { entity: 'customer', table: 'customers', col: null, out: outCustomer, made: () => ['customer.created'], moved: () => [] },
+  { entity: 'job', table: 'jobs', col: 'status', out: outJob, made: () => ['job.created'], moved: j => ['job.status_changed', ...(j.status === 'completed' ? ['job.completed'] : j.status === 'cancelled' ? ['job.cancelled'] : [])] },
+  { entity: 'doc', table: 'docs', col: 'status', out: outDoc, made: d => [d.kind + '.created'], moved: d => [d.kind + '.' + (d.status === 'void' ? 'voided' : d.status)].filter(e => EVENTS[e]) },
+  { entity: 'payment', table: 'payments', col: 'status', out: outPayment, made: p => p.status !== 'succeeded' ? [] : [p.amount < 0 ? 'payment.refunded' : 'payment.received'], moved: () => [] },
+];
+function scanEvents() {
+  const quiet = !setting('ev_ready'); // first run: remember everything, announce nothing
+  for (const w of WATCH) {
+    const cur = w.col ? `COALESCE(t.${w.col},'')` : "''";
+    const rows = q(`SELECT t.*, s.id _known, s.status _prev FROM ${w.table} t LEFT JOIN ev_state s ON s.entity=? AND s.id=t.id WHERE s.id IS NULL OR COALESCE(s.status,'')<>${cur} ORDER BY t.id LIMIT 500`, w.entity);
+    for (const r of rows) {
+      run('INSERT OR REPLACE INTO ev_state(entity,id,status) VALUES(?,?,?)', w.entity, r.id, w.col ? r[w.col] ?? '' : '');
+      if (quiet) continue;
+      const { _known, _prev, ...row } = r;
+      for (const ev of _known == null ? w.made(row) : w.moved(row)) try { emit(ev, w.out(row), _known == null ? undefined : { previous_status: _prev }); } catch (e) { console.warn('event', ev, e.message); }
+    }
+  }
+  if (quiet) setting('ev_ready', '1');
+}
+let scanTimer = null;
+const queueScan = () => { if (!scanTimer) scanTimer = setTimeout(() => { scanTimer = null; try { scanEvents(); } catch (e) { console.warn('events:', e.message); } }, 400); };
+setInterval(queueScan, 30000).unref(); queueScan();
+
+// Sending. Each message is signed with the address's own secret so the receiver can prove it came from here.
+const hookWants = (h, ev) => { let l = []; try { l = JSON.parse(h.events || '[]'); } catch {} return l.includes('*') || l.includes(ev); };
+function emit(event, data, extra) {
+  const to = q('SELECT * FROM hooks WHERE active=1').filter(h => hookWants(h, event));
+  if (!to.length) return;
+  const payload = { id: 'evt_' + crypto.randomBytes(12).toString('hex'), event, created: new Date().toISOString(), ...extra, data };
+  for (const h of to) deliver(h, payload, 1);
+}
+async function deliver(h, payload, attempt) {
+  const body = JSON.stringify(payload), t0 = Date.now(); let status = 0, error = null;
+  try {
+    const r = await fetch(h.url, { method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(10000), body, headers: { 'Content-Type': 'application/json', 'User-Agent': 'FSM-Webhooks/1.0',
+      'X-Webhook-Event': payload.event, 'X-Webhook-Id': payload.id, 'X-Webhook-Attempt': String(attempt), 'X-Webhook-Signature': 'sha256=' + crypto.createHmac('sha256', h.secret).update(body).digest('hex') } });
+    status = r.status; if (status < 200 || status > 299) error = 'Answered ' + status;
+  } catch (e) { error = e.name === 'TimeoutError' ? 'No answer within 10 seconds' : String(e.cause?.code || e.message).slice(0, 120); }
+  run('INSERT INTO hook_log(hook_id,event,event_id,status,ms,error,attempt) VALUES(?,?,?,?,?,?,?)', h.id, payload.event, payload.id, status, Date.now() - t0, error, attempt);
+  run('DELETE FROM hook_log WHERE id < (SELECT MAX(id) FROM hook_log) - 300');
+  if (!error) return run('UPDATE hooks SET fails=0 WHERE id=?', h.id), true;
+  if (status === 410) return run('DELETE FROM hooks WHERE id=?', h.id), false; // "Gone": the other app no longer wants these (Zapier does this when a Zap is switched off)
+  if (attempt < 3 && payload.event !== 'ping') { setTimeout(() => { const now = one('SELECT * FROM hooks WHERE id=? AND active=1', h.id); if (now) deliver(now, payload, attempt + 1); }, attempt === 1 ? 30000 : 300000).unref(); return false; }
+  if (payload.event !== 'ping') run('UPDATE hooks SET fails=fails+1, active=CASE WHEN fails+1>=15 THEN 0 ELSE active END WHERE id=?', h.id); // 15 lost messages in a row: paused
+  return false;
+}
+function hookFields(body) {
+  const url = String(body.url || body.target_url || body.hookUrl || '').trim();
+  let u; try { u = new URL(url); } catch { throw httpErr(400, 'That web address does not look right. It should start with https://'); }
+  if (!/^https?:$/.test(u.protocol) || url.length > 500) throw httpErr(400, 'The address must start with https:// or http://');
+  let events = Array.isArray(body.events) ? body.events : body.event ? [body.event] : ['*'];
+  events = [...new Set(events.map(String))].filter(e => e === '*' || EVENTS[e]);
+  if (!events.length) throw httpErr(400, 'Pick at least one event. See GET /api/v1/events for the list.');
+  return { url, events: events.includes('*') ? ['*'] : events };
+}
+function addHook(body, source) {
+  const f = hookFields(body);
+  if (one('SELECT COUNT(*) n FROM hooks').n >= 50) throw httpErr(400, 'There are already 50 webhooks. Remove one first.');
+  const secret = 'whsec_' + crypto.randomBytes(24).toString('hex');
+  const id = Number(run('INSERT INTO hooks(url,events,secret,source) VALUES(?,?,?,?)', f.url, JSON.stringify(f.events), secret, source).lastInsertRowid);
+  return { id, url: f.url, events: f.events, secret, active: true };
+}
+const hookOut = h => ({ id: h.id, url: h.url, events: JSON.parse(h.events || '[]'), active: !!h.active, source: h.source, failed_in_a_row: h.fails, created: iso(h.created) });
+function sampleFor(event) {
+  if (event === 'ping') return { message: 'Test message. Your webhook works.' };
+  const w = WATCH.find(x => x.entity === ({ estimate: 'doc', invoice: 'doc' }[event.split('.')[0]] || event.split('.')[0])); if (!w) return {};
+  const kind = event.split('.')[0], extra = w.entity === 'doc' ? `WHERE kind='${kind === 'estimate' ? 'estimate' : 'invoice'}'` : event === 'payment.refunded' ? 'WHERE amount<0' : event === 'payment.received' ? 'WHERE amount>0' : '';
+  const row = one(`SELECT * FROM ${w.table} ${extra} ORDER BY id DESC LIMIT 1`);
+  return row ? w.out(row) : {};
+}
+
+// API keys. Only a fingerprint (hash) of each key is stored, so a key can be shown once and never again.
+const keyHash = k => crypto.createHash('sha256').update(String(k)).digest('hex');
+const apiHits = new Map(); // key id -> [minute, count]
+function apiAuth(req, r) {
+  const k = (String(req.headers.authorization || '').match(/^Bearer\s+(\S+)/i)?.[1]) || req.headers['x-api-key'];
+  if (!k) throw httpErr(401, 'Missing API key. Send the header  Authorization: Bearer YOUR_KEY');
+  const key = one('SELECT * FROM api_keys WHERE hash=? AND revoked=0', keyHash(k));
+  if (!key) throw httpErr(401, 'This API key is not valid or was removed');
+  const min = Math.floor(Date.now() / 60000), hit = apiHits.get(key.id);
+  if (hit && hit[0] === min) { if (++hit[1] > 120) throw httpErr(429, 'Too many requests. The limit is 120 a minute for each key.'); } else apiHits.set(key.id, [min, 1]);
+  if (r.write && key.scope !== 'write') throw httpErr(403, 'This key can only read. Make a key with "Read and write" to add or change things.');
+  if (!key.last_used || Date.now() - new Date(key.last_used.replace(' ', 'T') + 'Z') > 60000) run('UPDATE api_keys SET last_used=CURRENT_TIMESTAMP WHERE id=?', key.id);
+  return key;
+}
+const api = (m, p, h, write) => route(m, '/api/v1' + p, h, { api: true, write: !!write });
+function v1list(table, where, args, url, out) {
+  const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit')) || 50)), page = Math.max(1, Number(url.searchParams.get('page')) || 1);
+  for (const [param, op] of [['created_since', '>='], ['created_before', '<']]) { const v = url.searchParams.get(param); if (v) { if (isNaN(new Date(v))) throw httpErr(400, param + ' must be a date, for example 2026-01-31'); where += ` AND created${op}?`; args.push(sqlTime(v)); } }
+  const rows = q(`SELECT * FROM ${table} WHERE ${where} ORDER BY id DESC LIMIT ? OFFSET ?`, ...args, limit + 1, (page - 1) * limit);
+  return { data: rows.slice(0, limit).map(out), page, limit, has_more: rows.length > limit };
+}
+const v1one = (table, where, id, out) => { const r = one(`SELECT * FROM ${table} WHERE ${where} AND id=?`, id); if (!r) throw httpErr(404, 'Not found'); return out(r); };
+const sp = (url, k) => url.searchParams.get(k);
+
+api('GET', '/me', ({ key }) => ({ business: cfg().company_name, key: key.name, access: key.scope, events: Object.keys(EVENTS) }));
+api('GET', '/events', () => ({ data: Object.entries(EVENTS).map(([event, description]) => ({ event, description })) }));
+api('GET', '/events/:event/sample', ({ p }) => { if (!EVENTS[p.event]) throw httpErr(404, 'Unknown event'); return { id: 'evt_sample', event: p.event, created: new Date().toISOString(), data: sampleFor(p.event) }; });
+
+api('GET', '/customers', ({ url }) => { const s = sp(url, 'search'), a = [];
+  let w = 'archived=0'; if (s) { w += ' AND (name LIKE ? OR phone LIKE ? OR email LIKE ?)'; a.push(`%${s}%`, `%${s}%`, `%${s}%`); }
+  return v1list('customers', w, a, url, outCustomer); });
+api('GET', '/customers/:id', ({ p }) => v1one('customers', '1=1', p.id, outCustomer));
+// Adds a customer, or returns the one already here with the same phone or email, so a repeated message never makes a duplicate.
+api('POST', '/customers', ({ body, key }) => {
+  if (!String(body.name || '').trim()) throw httpErr(400, 'name is required');
+  const email = String(body.email || '').toLowerCase();
+  const same = q('SELECT * FROM customers').find(c => samePhone(c.phone, body.phone) || (email && (c.email || '').toLowerCase() === email));
+  if (same) return { ...outCustomer(same), is_new: false };
+  const id = Number(run('INSERT INTO customers(name,phone,email,address,city,zip,notes,company,type,tags,state,phone2,billing_address,source) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)', ...custFields({ ...body, source: body.source || 'API: ' + key.name })).lastInsertRowid);
+  queueScan(); return { ...outCustomer(one('SELECT * FROM customers WHERE id=?', id)), is_new: true };
+}, true);
+
+api('GET', '/leads', ({ url }) => { const st = sp(url, 'status'); return v1list('leads', st ? 'status=?' : '1=1', st ? [st] : [], url, outLead); });
+api('GET', '/leads/:id', ({ p }) => v1one('leads', '1=1', p.id, outLead));
+api('POST', '/leads', ({ body, key }) => {
+  if (!body.name && !body.phone) throw httpErr(400, 'Send at least a name or a phone');
+  const t = (v, n) => String(v || '').slice(0, n);
+  const id = Number(run('INSERT INTO leads(name,phone,email,address,city,zip,source,service,message) VALUES(?,?,?,?,?,?,?,?,?)', t(body.name, 80) || 'Unknown', t(body.phone, 30), t(body.email, 120), t(body.address, 160), t(body.city, 60), t(body.zip, 12),
+    LEAD_SOURCES.includes(body.source) ? body.source : 'other', t(body.service, 80), t(body.message, 1500)).lastInsertRowid);
+  if (body.message) run('INSERT INTO lead_msgs(lead_id,dir,body) VALUES(?,?,?)', id, 'in', t(body.message, 1500));
+  act('lead', id, null, 'Lead added by another app (API key: ' + key.name + ')');
+  queueScan(); return outLead(one('SELECT * FROM leads WHERE id=?', id));
+}, true);
+
+api('GET', '/jobs', ({ url }) => { const a = []; let w = '1=1';
+  for (const k of ['status', 'date', 'customer_id']) if (sp(url, k)) { w += ` AND ${k}=?`; a.push(sp(url, k)); }
+  return v1list('jobs', w, a, url, outJob); });
+api('GET', '/jobs/:id', ({ p }) => v1one('jobs', '1=1', p.id, outJob));
+for (const kind of ['estimate', 'invoice']) {
+  api('GET', `/${kind}s`, ({ url }) => { const a = [kind]; let w = 'kind=?';
+    for (const k of ['status', 'customer_id', 'job_id']) if (sp(url, k)) { w += ` AND ${k}=?`; a.push(sp(url, k)); }
+    return v1list('docs', w, a, url, outDoc); });
+  api('GET', `/${kind}s/:id`, ({ p }) => v1one('docs', `kind='${kind}'`, p.id, outDoc));
+}
+api('GET', '/payments', ({ url }) => { const a = []; let w = "status='succeeded'";
+  for (const k of ['invoice_id', 'customer_id']) if (sp(url, k)) { w += ` AND ${k}=?`; a.push(sp(url, k)); }
+  return v1list('payments', w, a, url, outPayment); });
+
+// Webhook subscriptions through the API ("REST hooks": this is how Zapier and Make add and remove their own addresses)
+api('GET', '/webhooks', () => ({ data: q('SELECT * FROM hooks ORDER BY id').map(hookOut) }));
+api('POST', '/webhooks', ({ body, key }) => addHook(body, 'API: ' + key.name), true);
+api('DELETE', '/webhooks/:id', ({ p }) => { if (!run('DELETE FROM hooks WHERE id=?', p.id).changes) throw httpErr(404, 'Not found'); return { ok: true }; }, true);
+
+// The Integrations screen (Settings)
+route('GET', '/api/integrations', ({ user }) => { needSettings(user); return {
+  keys: q('SELECT k.id,k.name,k.tail,k.scope,k.created,k.last_used,u.name by FROM api_keys k LEFT JOIN users u ON u.id=k.created_by WHERE revoked=0 ORDER BY k.id DESC'),
+  hooks: q('SELECT * FROM hooks ORDER BY id DESC').map(hookOut), events: EVENTS, base: BASE_URL + '/api/v1',
+  log: q('SELECT l.event,l.status,l.ms,l.error,l.attempt,l.at,h.url FROM hook_log l LEFT JOIN hooks h ON h.id=l.hook_id ORDER BY l.id DESC LIMIT 25') }; });
+route('POST', '/api/integrations/keys', ({ user, body }) => { needSettings(user);
+  const name = String(body.name || '').trim().slice(0, 60); if (!name) throw httpErr(400, 'Give the key a name, for example Zapier');
+  const key = 'fsm_' + crypto.randomBytes(24).toString('hex');
+  run('INSERT INTO api_keys(name,hash,tail,scope,created_by) VALUES(?,?,?,?,?)', name, keyHash(key), key.slice(-4), body.scope === 'write' ? 'write' : 'read', user.id);
+  return { key, name }; });
+route('DELETE', '/api/integrations/keys/:id', ({ user, p }) => { needSettings(user); run('UPDATE api_keys SET revoked=1 WHERE id=?', p.id); return { ok: true }; });
+route('POST', '/api/integrations/hooks', ({ user, body }) => { needSettings(user); return addHook(body, 'settings'); });
+route('PUT', '/api/integrations/hooks/:id', ({ user, body, p }) => { needSettings(user);
+  const h = one('SELECT * FROM hooks WHERE id=?', p.id); if (!h) throw httpErr(404, 'Not found');
+  if (body.url || body.events) { const f = hookFields({ url: body.url || h.url, events: body.events || JSON.parse(h.events) }); run('UPDATE hooks SET url=?, events=? WHERE id=?', f.url, JSON.stringify(f.events), h.id); }
+  if (body.active !== undefined) run('UPDATE hooks SET active=?, fails=0 WHERE id=?', body.active ? 1 : 0, h.id);
+  return { ok: true }; });
+route('DELETE', '/api/integrations/hooks/:id', ({ user, p }) => { needSettings(user); run('DELETE FROM hooks WHERE id=?', p.id); return { ok: true }; });
+route('POST', '/api/integrations/hooks/:id/test', async ({ user, p }) => { needSettings(user);
+  const h = one('SELECT * FROM hooks WHERE id=?', p.id); if (!h) throw httpErr(404, 'Not found');
+  const ok = await deliver(h, { id: 'evt_' + crypto.randomBytes(12).toString('hex'), event: 'ping', created: new Date().toISOString(), data: sampleFor('ping') }, 1);
+  const l = one('SELECT status, error, ms FROM hook_log WHERE hook_id=? ORDER BY id DESC', h.id);
+  return { ok, status: l.status, error: l.error, ms: l.ms }; });
+
 // ---------- webhooks ----------
 // ScanPay: the source of truth for card / ACH / Tap to Pay payments.
 // Set up in ScanPay → Integrations: URL = BASE_URL/webhooks/scanpay, with a secret (= SCANPAY_WEBHOOK_SECRET).
@@ -1429,10 +1637,13 @@ http.createServer(async (req, res) => {
     const sid = (req.headers.cookie || '').match(/sid=([a-f0-9]+)/)?.[1];
     let user = null;
     if (sid) user = one('SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE token=? AND u.active=1', sid);
-    if (!r.public && !user) throw httpErr(401, 'Please sign in');
-    if (!r.public && req.method !== 'GET' && req.headers.origin && req.headers.origin !== new URL(BASE_URL).origin && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(req.headers.origin)
+    let key = null;
+    if (r.api) { key = apiAuth(req, r); user = null; }
+    if (!r.public && !r.api && !user) throw httpErr(401, 'Please sign in');
+    if (!r.public && !r.api && req.method !== 'GET' && req.headers.origin && req.headers.origin !== new URL(BASE_URL).origin && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(req.headers.origin)
       && new URL(req.headers.origin).host !== req.headers.host) throw httpErr(403, 'Bad origin');
-    const out = await r.h({ req, res, url, p, body, raw, user, sid });
+    const out = await r.h({ req, res, url, p, body, raw, user, sid, key });
+    if (req.method !== 'GET') queueScan();
     if (out && out.__file) { res.writeHead(200, { 'Content-Type': MIME[path.extname(out.__file)] || 'application/octet-stream', 'Cache-Control': 'private, max-age=86400' }); return fs.createReadStream(out.__file).pipe(res); }
     if (out && out.__text !== undefined) { res.writeHead(200, { 'Content-Type': 'text/plain' }); return res.end(out.__text); }
     res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(out));
